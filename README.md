@@ -51,9 +51,9 @@ Then either download `alt-shift-fix-<version>.zip` from [Releases](https://githu
   $sums = $release.assets | Where-Object name -eq 'SHA256SUMS.txt'
   $file = Join-Path $env:TEMP $zip.name
   Invoke-WebRequest $zip.browser_download_url -OutFile $file -UseBasicParsing
-  $expected = ((Invoke-WebRequest $sums.browser_download_url -UseBasicParsing).Content -split "`n" |
-    Where-Object { $_ -match [regex]::Escape($zip.name) }) -replace '\s.*$', ''
-  if ((Get-FileHash $file -Algorithm SHA256).Hash -ne $expected.Trim()) { throw 'SHA-256 mismatch, not installing.' }
+  Invoke-WebRequest $sums.browser_download_url -OutFile "$file.sha256" -UseBasicParsing
+  $expected = (Get-Content "$file.sha256" | Where-Object { $_ -match [regex]::Escape($zip.name) }) -split '\s+' | Select-Object -First 1
+  if (-not $expected -or (Get-FileHash $file -Algorithm SHA256).Hash -ne $expected) { throw 'SHA-256 mismatch, not installing.' }
   $dir = Join-Path $env:TEMP 'alt-shift-fix'
   Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
   Expand-Archive $file $dir
