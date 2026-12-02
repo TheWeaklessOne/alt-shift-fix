@@ -2,7 +2,7 @@
 
 Windows 11 often ignores **Alt+Shift** when you press both keys at the same time: the input language does not change, or the indicator blinks and flips back. Pressing them one after the other works, so the fault is easy to miss and hard to get used to. Microsoft has not fixed it; people have reported it on [Microsoft Q&A](https://learn.microsoft.com/en-us/answers/a/12721564) and [Tech Community](https://techcommunity.microsoft.com/discussions/windows11/windows-11-language-switch-hot-keys-dont-always-work-or-work-slowly-/4105408) since 2024.
 
-alt-shift-fix is a small Windows program (one exe, no dependencies) that takes over Alt+Shift. It turns the Windows hotkey off and switches the layout itself, with the same rules as Windows, so you keep pressing Alt+Shift the way you always did.
+alt-shift-fix is a small Windows program (one exe, nothing else to install) that takes over Alt+Shift. It turns the Windows hotkey off and switches the layout itself, with the same rules as Windows, so you keep pressing Alt+Shift the way you always did.
 
 Русское описание ниже: [по-русски](#по-русски).
 
@@ -29,7 +29,7 @@ alt-shift-fix is a small Windows program (one exe, no dependencies) that takes o
 | Ctrl+Alt+Shift, Win+Alt+Shift | no switch | no switch |
 | Alt+Shift while W is held in a game | not compared | switches: keys held from before do not count, and neither does their auto-repeat |
 
-It works with the left and right Alt and either Shift and cycles through all installed layouts. It sends the change straight to the focused window with `WM_INPUTLANGCHANGEREQUEST`, checks 80 ms later that the window took it, and asks again if not. It does not go through Win+Space, which uses the same unreliable Windows switcher. No window, no tray icon, no mouse hook.
+It works with the left and right Alt and either Shift and cycles through all installed layouts in the order of `GetKeyboardLayoutList`. With two layouts this is the same as Windows; with three or more, or two layouts of one language, the order can differ from the Windows hotkey, which steps through languages. It sends the change straight to the focused window with `WM_INPUTLANGCHANGEREQUEST`, checks 80 ms later that the window took it, and asks again if not. It does not go through Win+Space, which uses the same unreliable Windows switcher. No window, no tray icon, no mouse hook.
 
 ## Install
 
@@ -90,8 +90,10 @@ PowerShell does not wait for a windowless program unless its output is piped, he
 - **The Windows hotkey is off while it runs.** It sets `HKCU\Keyboard Layout\Toggle` (`Hotkey`, `Language Hotkey`, `Layout Hotkey`) to `3` (not assigned), because both handling Alt+Shift would switch twice. It records your previous values the first time and puts them back when it exits, at sign-out and shutdown, and while the PC is locked (its keyboard hook does not see the lock screen). This also turns off the Ctrl+Shift and grave-accent options in *Settings > Time & language > Typing > Advanced keyboard settings > Input language hot keys*. Win+Space keeps working. If Windows Settings turns the hotkey back on, it is turned off again within 30 seconds.
 - **Right Alt on layouts with AltGr** (German, French, Polish and others): Windows reports AltGr as Ctrl+Alt, so AltGr+Shift does not switch, just like the Windows hotkey. Use the left Alt.
 - **Shift+Alt+drag** (column selection in VS Code and other editors) switches the layout when you let go, as Windows does. There is no mouse hook on purpose: with a high polling-rate mouse it would sit on every movement.
-- **Games with anti-cheat:** it reads keys with a low-level keyboard hook, sends one unassigned key (`0xE8`) when Shift is held before Alt so the app does not open its menu on the lone Alt, and posts the layout change to the focused window. Some anti-cheat systems dislike any keyboard hook. Check your game's rules.
+- **Games with anti-cheat:** it reads keys with a low-level keyboard hook, sends one unassigned key (`0xE8`) when you let go of Alt after a chord, so the app does not open its menu as it would after a lone Alt press, and posts the layout change to the focused window. Some anti-cheat systems dislike any keyboard hook. Check your game's rules.
 - **Logs:** `errors.log` (and `debug.log` with `--debug`) in `%LOCALAPPDATA%\alt-shift-fix`, or in `logs` next to the exe for an administrator install. `debug.log` records key codes: delete it when you are done.
+- **Windows that even an administrator copy cannot reach:** the On-Screen Keyboard and a few other accessibility tools run with UI Access; Windows does not let other programs drive them. Win+Space works there.
+- **Several users on one PC:** each user installs it for themselves; each gets their own sign-in task (`alt-shift-fix-<user SID>`) and their own settings. An administrator install shares the exe in Program Files, and `uninstall` keeps that folder while other users still use it.
 - **Not tested:** the Start menu search box, classic console windows (conhost), UWP apps such as Settings and Calculator. If switching does not work somewhere, open an issue with the app name and, if you can, a `--debug` log of three presses there.
 
 ## How it was tested
@@ -100,8 +102,9 @@ On Windows 11 25H2 (build 26200), English (US) and Russian layouts:
 
 - With synthetic key events (`SendInput`), the Windows hotkey missed 3 of 72 simultaneous presses, and switching through Win+Space missed 9 of 50. By hand it failed much more often; the test only shows the fault is in Windows, not in the keyboard.
 - The chord rules are unit tests in [src/chord.rs](src/chord.rs): run `cargo test`.
-- [tests/scenarios.ps1](tests/scenarios.ps1) sends the cases from the table above as real key events, with a second AutoHotkey script running (another keyboard hook changed which events version 1.0.0 saw).
-- `install`, `install` again, `uninstall`; a killed process brought back by the task.
+- [tests/scenarios.ps1](tests/scenarios.ps1) sends the cases from the table above as real key events, with a second AutoHotkey script running (another keyboard hook changed which events version 1.0.0 saw): 36 of 36 on 2.0.0. 100 fast chords in five press orders: 100 of 100.
+- `install` over version 1.x and over itself, `install --user` and back, `uninstall`; a killed process brought back by the task.
+- Not tested yet: a real lock screen, two users on one PC, Windows 10.
 
 ## How it works
 
@@ -132,6 +135,6 @@ The exe is `target\release\alt-shift-fix.exe`. Release builds come from [GitHub 
 
 alt-shift-fix: маленькая программа (один exe без зависимостей), которая выключает системный хоткей и переключает раскладку сама, по тем же правилам, что и Windows: одновременное нажатие, «держу Shift, тапаю Alt» (переключает на каждом тапе), отмена при Alt+Shift+Tab и других сочетаниях, Ctrl+Alt+Shift не трогает. Окон и иконки в трее нет.
 
-Установка: скачайте `alt-shift-fix.exe` из [Releases](https://github.com/TheWeaklessOne/alt-shift-fix/releases/latest) и запустите его двойным щелчком или командой `alt-shift-fix.exe install`, либо вставьте в PowerShell команду из раздела [Install](#install). Пока exe не подписан, SmartScreen может предупредить: сверьте SHA-256 с `SHA256SUMS.txt` и нажмите «Подробнее» > «Выполнить в любом случае». Администратору программа ставится в Program Files и работает и в окнах, запущенных от администратора (один запрос UAC при установке). Удаление: `alt-shift-fix.exe uninstall`, он вернёт прежние настройки Windows. Версию 1.x на AutoHotkey установщик удаляет сам.
+Установка: скачайте `alt-shift-fix.exe` из [Releases](https://github.com/TheWeaklessOne/alt-shift-fix/releases/latest) и запустите его двойным щелчком или командой `alt-shift-fix.exe install`, либо вставьте в PowerShell команду из раздела [Install](#install). Пока exe не подписан, SmartScreen может предупредить: сверьте SHA-256 с `SHA256SUMS.txt` и нажмите «Подробнее» > «Выполнить в любом случае». Администратору программа ставится в Program Files и работает и в окнах, запущенных от администратора (один запрос UAC при установке). На одном ПК каждый пользователь ставит её себе сам. Удаление: `alt-shift-fix.exe uninstall`, он вернёт прежние настройки Windows. Версию 1.x на AutoHotkey установщик удаляет сам.
 
 Пока программа работает, системные сочетания для смены языка (включая Ctrl+Shift и Ё) выключены, Win+Space работает. При выходе, выходе из системы и на экране блокировки она возвращает их обратно. Правый Alt на раскладках с AltGr не переключает, как и в самой Windows.

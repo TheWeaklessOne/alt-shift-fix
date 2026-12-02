@@ -1,0 +1,5 @@
+# Static C runtime: the exe runs without the VC++ redistributable.
+# DEPENDENTLOADFLAG 0x800 (LOAD_LIBRARY_SEARCH_SYSTEM32): DLLs the exe loads
+# come from System32 only, never from the folder it was started from.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/DEPENDENTLOADFLAG:0x800"]

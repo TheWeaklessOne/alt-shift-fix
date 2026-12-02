@@ -186,19 +186,25 @@ fn end_stragglers() {
     }
 }
 
-/// `stop`: ask the running copy to quit and wait for it.
+/// `stop`: ask the running copy to quit and wait until it has ended.
 pub fn stop_running() -> Result<usize, String> {
     let n = ask_others_to_exit();
     if n == 0 {
         return Ok(0);
     }
-    if wait_gone(Duration::from_secs(5)) {
-        return Ok(n);
+    if !wait_gone(Duration::from_secs(5)) {
+        end_stragglers();
+        if !wait_gone(Duration::from_secs(2)) {
+            return Err(
+                "the running copy did not quit and could not be ended (it may run elevated)".into(),
+            );
+        }
     }
-    end_stragglers();
-    if wait_gone(Duration::from_secs(2)) {
-        Ok(n)
-    } else {
-        Err("the running copy did not quit and could not be ended (it may run elevated)".into())
+    // Its window goes first; it restores the hotkeys after that and releases
+    // the mutex when the process ends. Callers write the hotkeys or replace
+    // the exe next, so wait for the end.
+    if wait_acquire(Duration::from_secs(5)).is_none() {
+        return Err("the running copy closed its window but did not exit".into());
     }
+    Ok(n)
 }

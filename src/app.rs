@@ -3,7 +3,7 @@
 //! (and sends the mask key when needed); switching runs from the message loop
 //! right after the callback returns, so the hook always answers quickly.
 
-use crate::chord::{Action, Chord, VK_LMENU, VK_LSHIFT, VK_MASK, VK_RMENU, VK_RSHIFT, is_shift};
+use crate::chord::{Chord, VK_LMENU, VK_LSHIFT, VK_MASK, VK_RMENU, VK_RSHIFT, is_shift};
 use crate::wide::w;
 use crate::{hotkeys, instance, layout, log};
 use std::cell::RefCell;
@@ -14,7 +14,9 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::RemoteDesktop::{
-    NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
+    NOTIFY_FOR_THIS_SESSION, WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION,
+    WTS_SESSIONSTATE_LOCK, WTSFreeMemory, WTSINFOEXW, WTSQuerySessionInformationW,
+    WTSRegisterSessionNotification, WTSSessionInfoEx, WTSUnRegisterSessionNotification,
 };
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::System::Threading::{
@@ -27,7 +29,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, GetMessageW, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, KillTimer, LLKHF_EXTENDED,
+    DispatchMessageW, GetMessageW, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, KillTimer,
     MSG, MSGFLT_ALLOW, PostMessageW, PostQuitMessage, RegisterClassW, SetTimer, SetWindowsHookExW,
     TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP, WM_CLOSE, WM_DESTROY,
     WM_ENDSESSION, WM_KEYDOWN, WM_KEYUP, WM_QUERYENDSESSION, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
@@ -36,6 +38,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 /// Marks the program's own injected keys (dwExtraInfo), so its hook skips them.
 const MAGIC: usize = 0x4153_4658; // "ASFX"
+/// kbd.h: scan-code flag of keys the keyboard layout made up (fake Shift).
+const SCANCODE_SIMULATED: u32 = 0x200;
 const WM_APP_SWITCH: u32 = WM_APP + 1;
 const TIMER_RESYNC: usize = 1; // lost key-ups and a dead hook, every second
 const TIMER_REHOOK: usize = 2; // reinstall the hook, every 5 minutes
@@ -71,6 +75,8 @@ struct State {
     last: Option<Sent>,
     /// Workstation locked: the Windows hotkey is given back meanwhile.
     locked: bool,
+    /// Signing out or shutting down: leave the restored hotkey alone.
+    ending: bool,
     /// Resync ticks in a row on which Windows reported Alt or Shift down
     /// while the hook never saw the key go down.
     hook_misses: u8,
@@ -134,10 +140,12 @@ fn on_key(msg: u32, kb: &KBDLLHOOKSTRUCT) {
         _ => return,
     };
     let vk = kb.vkCode as u16;
-    // With NumLock on, Shift+Numpad4 makes Windows send a fake Shift-up
-    // before the numpad key (and a fake Shift-down after it). Those carry
-    // the extended flag; a real Shift key never does.
-    if is_shift(vk) && kb.flags & LLKHF_EXTENDED != 0 {
+    // With NumLock on, Shift+Numpad4 makes the keyboard layout send a fake
+    // Shift-up before the numpad key (and a fake Shift-down after it). Their
+    // scan code has SCANCODE_SIMULATED (0x200) set. Not the extended flag:
+    // the real right Shift carries that one.
+    if is_shift(vk) && kb.scanCode & SCANCODE_SIMULATED != 0 {
+        log::debug(format!("fake shift vk={vk:02X} sc={:X} ignored", kb.scanCode));
         return;
     }
     let action = with(|s| {
@@ -155,12 +163,13 @@ fn on_key(msg: u32, kb: &KBDLLHOOKSTRUCT) {
         }
         (a, s.hwnd)
     });
-    match action {
-        Some((Action::Mask, _)) => send_mask(),
-        Some((Action::Switch, hwnd)) => unsafe {
-            PostMessageW(hwnd, WM_APP_SWITCH, 0, 0);
-        },
-        _ => {}
+    if let Some((a, hwnd)) = action {
+        if a.mask {
+            send_mask();
+        }
+        if a.switch {
+            unsafe { PostMessageW(hwnd, WM_APP_SWITCH, 0, 0) };
+        }
     }
 }
 
@@ -292,8 +301,17 @@ fn resync() {
     });
     if dead == Some(true) {
         log::error("the keyboard hook missed a held Alt or Shift twice; reinstalled it");
-        with(|s| s.hook_misses = 0);
         rehook();
+        // A key held since before the hook was installed is never seen going
+        // down: count it as held, so this does not repeat until it is released.
+        with(|s| {
+            s.hook_misses = 0;
+            for vk in [VK_LMENU, VK_RMENU, VK_LSHIFT, VK_RSHIFT] {
+                if unsafe { GetAsyncKeyState(vk as i32) } < 0 {
+                    s.chord.seed(vk, now());
+                }
+            }
+        });
     }
 }
 
@@ -302,7 +320,7 @@ fn on_timer(hwnd: HWND, id: usize) {
         TIMER_RESYNC => resync(),
         TIMER_REHOOK => rehook(),
         TIMER_SETTINGS => {
-            if with(|s| s.locked) == Some(false) && hotkeys::disable() {
+            if with(|s| !s.locked && !s.ending) == Some(true) && hotkeys::disable() {
                 log::debug("Windows hotkey was back on; turned it off again");
             }
         }
@@ -346,6 +364,7 @@ unsafe extern "system" fn wnd_proc(
                 if wparam != 0 {
                     // Signing out or shutting down: the process may be ended
                     // right after this returns, so give Alt+Shift back now.
+                    with(|s| s.ending = true);
                     hotkeys::restore();
                     log::debug("session ending: hotkeys restored");
                 }
@@ -398,6 +417,30 @@ fn create_window() -> HWND {
     }
 }
 
+/// Whether this session is locked now (WTSSessionInfoEx).
+fn session_locked() -> bool {
+    unsafe {
+        let mut buf: *mut u16 = null_mut();
+        let mut len = 0u32;
+        if WTSQuerySessionInformationW(
+            WTS_CURRENT_SERVER_HANDLE,
+            WTS_CURRENT_SESSION,
+            WTSSessionInfoEx,
+            &mut buf,
+            &mut len,
+        ) == 0
+            || buf.is_null()
+        {
+            return false;
+        }
+        let info = &*(buf as *const WTSINFOEXW);
+        let locked =
+            info.Level == 1 && info.Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_LOCK as i32;
+        WTSFreeMemory(buf.cast());
+        locked
+    }
+}
+
 /// Runs until asked to quit. Returns the process exit code.
 pub fn run() -> i32 {
     // A crash must not open a Windows error dialog either.
@@ -411,7 +454,14 @@ pub fn run() -> i32 {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     }
     hotkeys::record_once();
-    hotkeys::disable();
+    // Started while the PC is locked (the task brings back a copy that
+    // died): keep the Windows hotkey for the lock screen until unlock.
+    let locked = session_locked();
+    if locked {
+        hotkeys::restore();
+    } else {
+        hotkeys::disable();
+    }
 
     let hwnd = create_window();
     if hwnd.is_null() {
@@ -439,7 +489,8 @@ pub fn run() -> i32 {
             chord: Chord::new(),
             exit_msg,
             last: None,
-            locked: false,
+            locked,
+            ending: false,
             hook_misses: 0,
         })
     });

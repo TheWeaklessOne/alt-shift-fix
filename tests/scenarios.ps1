@@ -2,7 +2,7 @@
 # Sends Alt/Shift/Ctrl/F23/F24 key events with SendInput to the foreground window
 # (normally the console you run this from) and checks how its keyboard layout
 # changes. Needs exactly two layouts installed. A scenario during which the foreground window changes is skipped.
-# Usage:  .\tests\scenarios.ps1 [-Rounds 3] [-Settle 400]
+# Usage:  .\tests\scenarios.ps1 [-Rounds 3] [-Settle 250]
 # Do not touch the keyboard while it runs. Each scenario ends with every key released.
 param([int]$Rounds = 3, [int]$Settle = 250)
 Add-Type @"
@@ -15,15 +15,16 @@ public static class K {
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, IntPtr p);
   [DllImport("user32.dll")] public static extern IntPtr GetKeyboardLayout(uint tid);
-  public static INPUT Key(ushort vk, ushort sc, bool up) { var x = new INPUT(); x.type = 1; x.ki.wVk = vk; x.ki.wScan = sc; x.ki.dwFlags = up ? 2u : 0u; return x; }
+  public static INPUT Key(ushort vk, ushort sc, bool up, bool ext) { var x = new INPUT(); x.type = 1; x.ki.wVk = vk; x.ki.wScan = sc; x.ki.dwFlags = (up ? 2u : 0u) | (ext ? 1u : 0u); return x; }
   public static void Send(params INPUT[] a) { SendInput((uint)a.Length, a, Marshal.SizeOf(typeof(INPUT))); }
   public static IntPtr Fg() { return GetForegroundWindow(); }
   public static long Layout() { var h = GetForegroundWindow(); return GetKeyboardLayout(GetWindowThreadProcessId(h, IntPtr.Zero)).ToInt64() & 0xFFFF; }
 }
 "@
-$keys = @{ A=@(0xA4,0x38); S=@(0xA0,0x2A); R=@(0xA1,0x36); C=@(0xA2,0x1D); X=@(0x87,0x76); Y=@(0x86,0x6E); B=@(0xA5,0x38) }  # A=LAlt S=LShift R=RShift C=LCtrl X=F24 Y=F23 B=RAlt
-function D($k) { [K]::Key($keys[$k][0], $keys[$k][1], $false) }
-function U($k) { [K]::Key($keys[$k][0], $keys[$k][1], $true) }
+# vk, scan code, extended flag (set by a real keyboard for RShift and RAlt)
+$keys = @{ A=@(0xA4,0x38,$false); S=@(0xA0,0x2A,$false); R=@(0xA1,0x36,$true); C=@(0xA2,0x1D,$false); X=@(0x87,0x76,$false); Y=@(0x86,0x6E,$false); B=@(0xA5,0x38,$true) }  # A=LAlt S=LShift R=RShift C=LCtrl X=F24 Y=F23 B=RAlt
+function D($k) { [K]::Key($keys[$k][0], $keys[$k][1], $false, $keys[$k][2]) }
+function U($k) { [K]::Key($keys[$k][0], $keys[$k][1], $true, $keys[$k][2]) }
 function W { Start-Sleep -Milliseconds $Settle }
 # Each step: keys to send in one batch ('+X' down, '-X' up), then '?' = check expected switch count so far.
 $scen = [ordered]@{

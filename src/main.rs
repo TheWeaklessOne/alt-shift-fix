@@ -125,7 +125,9 @@ fn main() {
         // The non-elevated parent prints the report.
     } else if console {
         print_lines(&out);
-    } else if !out.is_empty() {
+    } else if command.is_empty() && !out.is_empty() {
+        // Only a double-click gets a box; a command started by another
+        // program without a console stays silent (the exit code tells).
         message_box(&out.join("\n"), code == 0);
     }
     std::process::exit(code);

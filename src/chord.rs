@@ -28,14 +28,18 @@ pub const VK_MASK: u16 = 0xE8;
 /// treated as released (its key-up was lost).
 pub const STALE_MS: u64 = 500;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Action {
-    None,
-    /// Send the mask key now: Shift was down first and Alt just went down, so
-    /// the app would otherwise see a lone Alt press and open its menu bar.
-    Mask,
+/// What to do after a key event. Both can be set (Alt released last).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Action {
+    /// Send the mask key now, from the hook: Shift was down first and this
+    /// Alt is going up, so the app would otherwise see a lone Alt press and
+    /// open its menu bar. Keys sent from inside a low-level hook reach the
+    /// app before the event being handled, so the app sees
+    /// Alt-down, mask, Alt-up. Sent at Alt-down, the mask would land before
+    /// the Alt and not mask it.
+    pub mask: bool,
     /// Switch to the next layout.
-    Switch,
+    pub switch: bool,
 }
 
 #[derive(Default)]
@@ -46,6 +50,9 @@ pub struct Chord {
     /// at the next one.
     suspects: HashSet<u16>,
     armed: bool,
+    /// The Alt that armed the chord while Shift was already down: mask it
+    /// when it goes up.
+    mask_alt: Option<u16>,
 }
 
 /// Injected events sometimes use the generic codes; the hook reports real
@@ -94,33 +101,43 @@ impl Chord {
     /// One key event. `now` is a millisecond clock (the event time).
     pub fn key(&mut self, vk: u16, is_down: bool, now: u64) -> Action {
         let vk = normalize(vk);
+        let mut out = Action::default();
         if vk == 0 || vk == VK_MASK {
-            return Action::None;
+            return out;
         }
         self.suspects.remove(&vk);
         if is_down {
             if self.down.contains_key(&vk) {
-                return Action::None; // auto-repeat: not a new key
+                return out; // auto-repeat: not a new key
             }
             self.down.insert(vk, now);
             if !(is_alt(vk) || is_shift(vk)) {
                 self.armed = false; // a new key-down cancels the chord
-                return Action::None;
+                return out;
             }
             let was_armed = self.armed;
             self.armed = self.any(is_alt) && self.any(is_shift) && !self.any(is_blocker);
             if self.armed && !was_armed && is_alt(vk) {
-                return Action::Mask;
+                self.mask_alt = Some(vk);
             }
-            Action::None
         } else {
             self.down.remove(&vk);
+            if self.mask_alt == Some(vk) {
+                self.mask_alt = None;
+                out.mask = true;
+            }
             if (is_alt(vk) || is_shift(vk)) && self.armed {
                 self.armed = false;
-                return Action::Switch;
+                out.switch = true;
             }
-            Action::None
         }
+        out
+    }
+
+    /// A key Windows reports down that the hook never saw (it was held when
+    /// the hook was installed): track it as held, without arming anything.
+    pub fn seed(&mut self, vk: u16, now: u64) {
+        self.down.entry(normalize(vk)).or_insert(now);
     }
 
     /// Drop keys whose key-up was lost (secure desktop, UAC prompt, a hook
@@ -139,6 +156,9 @@ impl Chord {
             }
         });
         self.suspects.retain(|vk| self.down.contains_key(vk));
+        if self.mask_alt.is_some_and(|vk| !self.down.contains_key(&vk)) {
+            self.mask_alt = None;
+        }
         if !(self.any(is_alt) && self.any(is_shift)) {
             self.armed = false;
         }
@@ -162,11 +182,9 @@ mod tests {
         let mut c = Chord::new();
         let (mut sw, mut mask) = (0, 0);
         for (i, &(vk, down)) in steps.iter().enumerate() {
-            match c.key(vk, down, i as u64 * 10) {
-                Action::Switch => sw += 1,
-                Action::Mask => mask += 1,
-                Action::None => {}
-            }
+            let a = c.key(vk, down, i as u64 * 10);
+            sw += a.switch as usize;
+            mask += a.mask as usize;
         }
         (sw, mask)
     }
@@ -190,6 +208,29 @@ mod tests {
             run(&[d(S), d(A), u(A), d(A), u(A), d(A), u(A), u(S)]),
             (3, 3)
         );
+    }
+
+    #[test]
+    fn shift_first_and_released_first_still_masks_alt() {
+        // Shift-up is not a key-down, so the app would open its menu on Alt-up.
+        assert_eq!(run(&[d(S), d(A), u(S), u(A)]), (1, 1));
+    }
+
+    #[test]
+    fn mask_comes_with_alt_up_not_alt_down() {
+        let mut c = Chord::new();
+        c.key(S, true, 0);
+        assert_eq!(c.key(A, true, 10), Action::default());
+        let up = c.key(A, false, 20);
+        assert!(up.mask && up.switch);
+    }
+
+    #[test]
+    fn seeded_key_counts_as_held_without_switching() {
+        let mut c = Chord::new();
+        c.seed(S, 0);
+        assert!(!c.key(A, true, 10).switch);
+        assert!(c.key(A, false, 20).switch);
     }
 
     #[test]
@@ -275,7 +316,7 @@ mod tests {
         assert_eq!(c.held_count(), 0);
         c.key(A, true, 2010);
         c.key(S, true, 2020);
-        assert_eq!(c.key(S, false, 2030), Action::Switch);
+        assert!(c.key(S, false, 2030).switch);
     }
 
     #[test]
@@ -287,7 +328,7 @@ mod tests {
         c.key(S, true, 0);
         c.resync(1000, |vk| vk == A);
         assert!(c.armed());
-        assert_eq!(c.key(S, false, 1001), Action::Switch);
+        assert!(c.key(S, false, 1001).switch);
     }
 
     #[test]
@@ -318,6 +359,6 @@ mod tests {
         c.resync(1000, |_| false);
         c.resync(2000, |_| false);
         assert!(!c.armed());
-        assert_eq!(c.key(A, false, 2010), Action::None);
+        assert!(!c.key(A, false, 2010).switch);
     }
 }

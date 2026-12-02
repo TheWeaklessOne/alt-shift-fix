@@ -19,19 +19,85 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr::null_mut;
 use std::time::Duration;
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+use crate::wide::from_pw;
+use std::sync::OnceLock;
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree};
+use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::{
-    GetTokenInformation, TOKEN_ELEVATION_TYPE, TOKEN_QUERY, TokenElevationType,
+    GetTokenInformation, TOKEN_ELEVATION_TYPE, TOKEN_QUERY, TOKEN_USER, TokenElevationType,
+    TokenUser,
 };
+use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, GetCurrentProcess, GetExitCodeProcess, INFINITE, OpenProcessToken,
     WaitForSingleObject,
 };
-use windows_sys::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
+use windows_sys::Win32::UI::Shell::{
+    FOLDERID_ProgramFiles, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, SHGetKnownFolderPath,
+    ShellExecuteExW,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
-pub const TASK: &str = "alt-shift-fix";
+/// Task name before 2.0.0 (and of the AutoHotkey version): one name for
+/// every user, so two users of one PC replaced each other's task.
+const OLD_TASK: &str = "alt-shift-fix";
+const TASK_PREFIX: &str = "alt-shift-fix-";
 const EXE: &str = "alt-shift-fix.exe";
+
+/// The sign-in task of this user: `alt-shift-fix-<user SID>`.
+pub fn task_name() -> &'static str {
+    static NAME: OnceLock<String> = OnceLock::new();
+    NAME.get_or_init(|| format!("{TASK_PREFIX}{}", user_sid()))
+}
+
+/// String SID of the user this process runs as.
+fn user_sid() -> String {
+    unsafe {
+        let mut token: HANDLE = null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return std::env::var("USERNAME").unwrap_or_default();
+        }
+        let mut buf = vec![0u64; 64]; // 512 bytes, aligned for TOKEN_USER
+        let mut len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenUser,
+            buf.as_mut_ptr().cast(),
+            (buf.len() * 8) as u32,
+            &mut len,
+        );
+        CloseHandle(token);
+        if ok == 0 {
+            return std::env::var("USERNAME").unwrap_or_default();
+        }
+        let user = &*(buf.as_ptr() as *const TOKEN_USER);
+        let mut s: *mut u16 = null_mut();
+        if ConvertSidToStringSidW(user.User.Sid, &mut s) == 0 || s.is_null() {
+            return std::env::var("USERNAME").unwrap_or_default();
+        }
+        let sid = from_pw(s);
+        LocalFree(s.cast());
+        sid
+    }
+}
+
+/// Program Files of this (64-bit) program, from the shell, not from the
+/// environment the caller passed in.
+fn program_files() -> PathBuf {
+    unsafe {
+        let mut p: *mut u16 = null_mut();
+        if SHGetKnownFolderPath(&FOLDERID_ProgramFiles, 0, null_mut(), &mut p) == 0 && !p.is_null()
+        {
+            let path = PathBuf::from(from_pw(p));
+            CoTaskMemFree(p.cast());
+            return path;
+        }
+        if !p.is_null() {
+            CoTaskMemFree(p.cast());
+        }
+    }
+    PathBuf::from(r"C:\Program Files")
+}
 // TOKEN_ELEVATION_TYPE values
 const ELEVATION_FULL: TOKEN_ELEVATION_TYPE = 2;
 const ELEVATION_LIMITED: TOKEN_ELEVATION_TYPE = 3;
@@ -51,10 +117,7 @@ impl Mode {
     }
     pub fn dir(self) -> PathBuf {
         match self {
-            Mode::Admin => PathBuf::from(
-                std::env::var_os("ProgramFiles").unwrap_or_else(|| r"C:\Program Files".into()),
-            )
-            .join("alt-shift-fix"),
+            Mode::Admin => program_files().join("alt-shift-fix"),
             Mode::User => PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default())
                 .join(r"Programs\alt-shift-fix"),
         }
@@ -178,7 +241,9 @@ fn task_xml(exe: &Path, mode: Mode) -> String {
 
 fn register_task(exe: &Path, mode: Mode) -> Result<(), String> {
     let xml = task_xml(exe, mode);
-    let path = std::env::temp_dir().join(format!("alt-shift-fix-task-{}.xml", std::process::id()));
+    // Written next to the exe: in admin mode only administrators can write
+    // there, unlike %TEMP%, which the user's other programs could swap.
+    let path = exe.with_file_name("task.xml");
     // schtasks wants UTF-16 with a BOM for an XML that says UTF-16.
     let mut bytes = vec![0xFF, 0xFE];
     for u in xml.encode_utf16() {
@@ -188,7 +253,7 @@ fn register_task(exe: &Path, mode: Mode) -> Result<(), String> {
     let r = schtasks(&[
         "/Create",
         "/TN",
-        TASK,
+        task_name(),
         "/XML",
         &path.to_string_lossy(),
         "/F",
@@ -197,15 +262,74 @@ fn register_task(exe: &Path, mode: Mode) -> Result<(), String> {
     r.map(|_| ())
 }
 
+fn tag<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
+    let open = format!("<{name}>");
+    let start = xml.find(&open)? + open.len();
+    let end = xml[start..].find(&format!("</{name}>"))? + start;
+    Some(&xml[start..end])
+}
+
+/// Exe path of a task, if the task exists.
+fn command_of(task: &str) -> Option<PathBuf> {
+    let xml = schtasks(&["/Query", "/TN", task, "/XML"]).ok()?;
+    Some(PathBuf::from(tag(&xml, "Command")?.replace("&amp;", "&")))
+}
+
+/// The pre-2.0 task `alt-shift-fix`, if it exists and runs as this user.
+fn old_task_is_mine() -> bool {
+    let Ok(xml) = schtasks(&["/Query", "/TN", OLD_TASK, "/XML"]) else {
+        return false;
+    };
+    let Some(user) = tag(&xml, "UserId") else {
+        return false;
+    };
+    let user = user.to_lowercase();
+    let name = std::env::var("USERNAME").unwrap_or_default().to_lowercase();
+    user == user_sid().to_lowercase()
+        || user == current_user().to_lowercase()
+        || (!name.is_empty() && user.rsplit('\\').next() == Some(name.as_str()))
+}
+
+/// Exe path of this user's sign-in task (or of the pre-2.0 one).
 pub fn task_command() -> Option<PathBuf> {
-    let xml = schtasks(&["/Query", "/TN", TASK, "/XML"]).ok()?;
-    let start = xml.find("<Command>")? + "<Command>".len();
-    let end = xml[start..].find("</Command>")? + start;
-    Some(PathBuf::from(xml[start..end].replace("&amp;", "&")))
+    command_of(task_name()).or_else(|| {
+        if old_task_is_mine() {
+            command_of(OLD_TASK)
+        } else {
+            None
+        }
+    })
 }
 
 fn task_exists() -> bool {
-    schtasks(&["/Query", "/TN", TASK]).is_ok()
+    schtasks(&["/Query", "/TN", task_name()]).is_ok()
+}
+
+/// Delete this user's pre-2.0 task, now replaced by the per-user one.
+fn remove_old_task(report: &mut Vec<String>) {
+    if old_task_is_mine() && schtasks(&["/Delete", "/TN", OLD_TASK, "/F"]).is_ok() {
+        report.push(format!("Removed the old scheduled task '{OLD_TASK}'."));
+    }
+}
+
+/// Sign-in tasks of other users of this PC that run the admin-mode copy.
+/// Only an elevated process sees them all.
+fn other_users_tasks() -> Vec<String> {
+    let Ok(list) = schtasks(&["/Query", "/FO", "CSV", "/NH"]) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = list
+        .lines()
+        .filter_map(|l| l.split(',').next())
+        .map(|n| n.trim_matches('"').trim_start_matches('\\').to_string())
+        .filter(|n| n.starts_with(TASK_PREFIX) && n != task_name())
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+        .into_iter()
+        .filter(|n| command_of(n).is_some_and(|p| p.starts_with(Mode::Admin.dir())))
+        .collect()
 }
 
 /// Remove what the AutoHotkey version (v1.x) installed. Its running copy is
@@ -255,9 +379,11 @@ fn install_files(mode: Mode, report: &mut Vec<String>) -> Result<PathBuf, String
     if !same_file(&me, &target) {
         std::fs::create_dir_all(&dir)
             .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        let old = target.with_extension("exe.old");
+        let _ = std::fs::remove_file(&old);
         let mut last = String::new();
         let mut copied = false;
-        for _ in 0..10 {
+        for attempt in 0..10 {
             match std::fs::copy(&me, &target) {
                 Ok(_) => {
                     copied = true;
@@ -265,19 +391,28 @@ fn install_files(mode: Mode, report: &mut Vec<String>) -> Result<PathBuf, String
                 }
                 Err(e) => last = e.to_string(),
             }
+            // Still locked after a few tries: another user's copy runs it.
+            // A running exe can be renamed, not overwritten; that copy keeps
+            // the old file until it ends, the next install deletes it.
+            if attempt == 3 && target.exists() && std::fs::rename(&target, &old).is_ok() {
+                continue;
+            }
             std::thread::sleep(Duration::from_millis(300));
         }
         if !copied {
             return Err(format!("cannot copy to {}: {last}", target.display()));
         }
     }
-    // The other mode's copy, if this is a switch between modes.
+    // The other mode's copy, if this is a switch between modes. Program
+    // Files stays while other users' tasks start the copy there.
     let other = if mode == Mode::Admin {
         Mode::User
     } else {
         Mode::Admin
     };
-    if other.dir().join(EXE).exists() && (other == Mode::User || is_elevated()) {
+    if other.dir().join(EXE).exists()
+        && (other == Mode::User || (is_elevated() && other_users_tasks().is_empty()))
+    {
         let _ = std::fs::remove_dir_all(other.dir());
     }
     register_task(&target, mode).map_err(|e| format!("cannot register the sign-in task: {e}"))?;
@@ -287,8 +422,10 @@ fn install_files(mode: Mode, report: &mut Vec<String>) -> Result<PathBuf, String
         mode.name()
     ));
     report.push(format!(
-        "Starts at sign-in via the scheduled task '{TASK}'."
+        "Starts at sign-in via the scheduled task '{}'.",
+        task_name()
     ));
+    remove_old_task(report);
     remove_legacy(report);
     Ok(target)
 }
@@ -337,10 +474,10 @@ pub fn write_report(path: Option<&str>, lines: &[String]) {
 }
 
 fn start_task() -> Result<(), String> {
-    schtasks(&["/Run", "/TN", TASK]).map(|_| ())
+    schtasks(&["/Run", "/TN", task_name()]).map(|_| ())
 }
 
-/// Wait up to `secs` for exactly one running copy.
+/// Wait up to `secs` for a running copy in this session.
 fn wait_running(secs: u64) -> bool {
     for _ in 0..secs * 10 {
         if instance::windows()
@@ -366,6 +503,11 @@ pub fn install(
     } else {
         Mode::Admin
     };
+    if !elevated_step {
+        // Before anything stops a running copy (its exit restores the
+        // record): a first install records the user's own settings here.
+        hotkeys::record_once();
+    }
     if elevated_step || mode == Mode::User || is_elevated() {
         if let Err(e) = install_files(mode, out) {
             out.push(format!("Install failed: {e}"));
@@ -379,8 +521,14 @@ pub fn install(
     } else {
         match run_elevated("install --elevated-step") {
             Ok((code, lines)) => {
+                let empty = lines.is_empty();
                 out.extend(lines);
                 if code != 0 {
+                    if empty {
+                        out.push(format!(
+                            "Install failed: the elevated step exited with code {code}."
+                        ));
+                    }
                     return 1;
                 }
             }
@@ -419,18 +567,21 @@ pub fn install(
     }
 }
 
-/// `uninstall`: stop, remove the task and files, give Alt+Shift back to Windows.
+/// `uninstall`: remove the task, stop, remove the files, give Alt+Shift
+/// back to Windows.
 pub fn uninstall(elevated_step: bool, report_path: Option<&str>, out: &mut Vec<String>) -> i32 {
-    let installed = task_command();
-    let admin_install = installed
-        .as_ref()
-        .is_some_and(|p| p.starts_with(Mode::Admin.dir()))
-        || Mode::Admin.dir().join(EXE).exists();
+    let admin_install = task_command().is_some_and(|p| p.starts_with(Mode::Admin.dir()));
     if admin_install && !is_elevated() && !elevated_step {
         match run_elevated("uninstall --elevated-step") {
             Ok((code, lines)) => {
+                let empty = lines.is_empty();
                 out.extend(lines);
                 if code != 0 {
+                    if empty {
+                        out.push(format!(
+                            "Uninstall failed: the elevated step exited with code {code}."
+                        ));
+                    }
                     return 1;
                 }
             }
@@ -440,21 +591,31 @@ pub fn uninstall(elevated_step: bool, report_path: Option<&str>, out: &mut Vec<S
             }
         }
     } else {
+        // The task first: its 5-minute trigger must not start a new copy
+        // after the running one is stopped.
+        if task_exists()
+            && let Err(e) = schtasks(&["/Delete", "/TN", task_name(), "/F"])
+        {
+            out.push(format!("Could not remove the scheduled task: {e}"));
+        }
+        remove_old_task(out);
         if let Err(e) = instance::stop_running() {
             out.push(format!("Uninstall failed: {e}"));
             write_report(report_path, out);
             return 1;
         }
-        if task_exists()
-            && let Err(e) = schtasks(&["/Delete", "/TN", TASK, "/F"])
-        {
-            out.push(format!("Could not remove the scheduled task: {e}"));
-        }
-        for mode in [Mode::Admin, Mode::User] {
-            if mode == Mode::Admin && !is_elevated() {
-                continue;
+        remove_dir_later(&Mode::User.dir(), out);
+        if is_elevated() {
+            let others = other_users_tasks();
+            if others.is_empty() {
+                remove_dir_later(&Mode::Admin.dir(), out);
+            } else if Mode::Admin.dir().exists() {
+                out.push(format!(
+                    "Kept {}: other users of this PC still use it (tasks {}).",
+                    Mode::Admin.dir().display(),
+                    others.join(", ")
+                ));
             }
-            remove_dir_later(&mode.dir(), out);
         }
         remove_legacy(out);
         if elevated_step {
@@ -484,7 +645,15 @@ fn remove_dir_later(dir: &Path, out: &mut Vec<String>) {
         "ping -n 4 127.0.0.1 >nul & rmdir /s /q \"{}\"",
         dir.display()
     );
-    match hidden(Command::new("cmd.exe").args(["/d", "/c", &script])).spawn() {
+    // cmd does not understand the backslash-escaped quotes that arg()
+    // writes, so the command line goes as is; the helper runs from %TEMP%
+    // so it does not hold the folder open itself.
+    let mut cmd = Command::new("cmd.exe");
+    cmd.arg("/d")
+        .arg("/c")
+        .raw_arg(format!("\"{script}\""))
+        .current_dir(std::env::temp_dir());
+    match hidden(&mut cmd).spawn() {
         Ok(_) => out.push(format!(
             "{} will be removed in a few seconds.",
             dir.display()
@@ -495,7 +664,7 @@ fn remove_dir_later(dir: &Path, out: &mut Vec<String>) {
 
 pub fn status(out: &mut Vec<String>) -> i32 {
     match task_command() {
-        Some(p) => out.push(format!("Installed: {} (task '{TASK}')", p.display())),
+        Some(p) => out.push(format!("Installed: {} (task '{}')", p.display(), task_name())),
         None => out.push("Installed: no sign-in task".into()),
     }
     let running: Vec<u32> = instance::windows()
