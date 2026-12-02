@@ -1,0 +1,281 @@
+//! Alt+Shift chord recognition with no Windows calls: feed key events in,
+//! get actions out. The rules copy the Windows input-language hotkey:
+//! - the chord arms when the second of Alt and Shift goes down;
+//! - the layout switches as soon as either key is released, so holding Shift
+//!   and tapping Alt (or the reverse) switches on every tap;
+//! - a new key-down while armed cancels it (Alt+Shift+Tab); keys held from
+//!   before the chord, such as W in a game, do not, and neither do their
+//!   auto-repeat key-downs;
+//! - Ctrl or Win held blocks it, so Ctrl+Alt+Shift shortcuts are left alone.
+
+use std::collections::HashMap;
+
+pub const VK_SHIFT: u16 = 0x10;
+pub const VK_CONTROL: u16 = 0x11;
+pub const VK_MENU: u16 = 0x12;
+pub const VK_LWIN: u16 = 0x5B;
+pub const VK_RWIN: u16 = 0x5C;
+pub const VK_LSHIFT: u16 = 0xA0;
+pub const VK_RSHIFT: u16 = 0xA1;
+pub const VK_LCONTROL: u16 = 0xA2;
+pub const VK_RCONTROL: u16 = 0xA3;
+pub const VK_LMENU: u16 = 0xA4;
+pub const VK_RMENU: u16 = 0xA5;
+/// Unassigned key the program sends to stop a lone Alt from opening a menu.
+pub const VK_MASK: u16 = 0xE8;
+
+/// A key that went down this long ago and that Windows reports as up is
+/// treated as released (its key-up was lost).
+pub const STALE_MS: u64 = 500;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    None,
+    /// Send the mask key now: Shift was down first and Alt just went down, so
+    /// the app would otherwise see a lone Alt press and open its menu bar.
+    Mask,
+    /// Switch to the next layout.
+    Switch,
+}
+
+#[derive(Default)]
+pub struct Chord {
+    /// Keys currently down -> time of their first key-down (ms).
+    down: HashMap<u16, u64>,
+    armed: bool,
+}
+
+/// Injected events sometimes use the generic codes; the hook reports real
+/// keys with the left/right ones.
+fn normalize(vk: u16) -> u16 {
+    match vk {
+        VK_SHIFT => VK_LSHIFT,
+        VK_CONTROL => VK_LCONTROL,
+        VK_MENU => VK_LMENU,
+        other => other,
+    }
+}
+
+pub fn is_alt(vk: u16) -> bool {
+    vk == VK_LMENU || vk == VK_RMENU
+}
+pub fn is_shift(vk: u16) -> bool {
+    vk == VK_LSHIFT || vk == VK_RSHIFT
+}
+pub fn is_blocker(vk: u16) -> bool {
+    matches!(vk, VK_LCONTROL | VK_RCONTROL | VK_LWIN | VK_RWIN)
+}
+
+impl Chord {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn armed(&self) -> bool {
+        self.armed
+    }
+
+    #[cfg(test)]
+    pub fn held_count(&self) -> usize {
+        self.down.len()
+    }
+
+    fn any(&self, f: fn(u16) -> bool) -> bool {
+        self.down.keys().any(|&vk| f(vk))
+    }
+
+    /// One key event. `now` is a millisecond clock (the event time).
+    pub fn key(&mut self, vk: u16, is_down: bool, now: u64) -> Action {
+        let vk = normalize(vk);
+        if vk == 0 || vk == VK_MASK {
+            return Action::None;
+        }
+        if is_down {
+            if self.down.contains_key(&vk) {
+                return Action::None; // auto-repeat: not a new key
+            }
+            self.down.insert(vk, now);
+            if !(is_alt(vk) || is_shift(vk)) {
+                self.armed = false; // a new key-down cancels the chord
+                return Action::None;
+            }
+            let was_armed = self.armed;
+            self.armed = self.any(is_alt) && self.any(is_shift) && !self.any(is_blocker);
+            if self.armed && !was_armed && is_alt(vk) {
+                return Action::Mask;
+            }
+            Action::None
+        } else {
+            self.down.remove(&vk);
+            if (is_alt(vk) || is_shift(vk)) && self.armed {
+                self.armed = false;
+                return Action::Switch;
+            }
+            Action::None
+        }
+    }
+
+    /// Drop keys whose key-up was lost (secure desktop, UAC prompt, a hook
+    /// that missed it). `still_down(vk)` asks Windows for the physical state.
+    /// Keys pressed in the last STALE_MS are left alone, so events still
+    /// queued behind this check are not misread.
+    pub fn resync(&mut self, now: u64, still_down: impl Fn(u16) -> bool) {
+        self.down
+            .retain(|&vk, &mut since| now.saturating_sub(since) <= STALE_MS || still_down(vk));
+        if !(self.any(is_alt) && self.any(is_shift)) {
+            self.armed = false;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const A: u16 = VK_LMENU;
+    const RA: u16 = VK_RMENU;
+    const S: u16 = VK_LSHIFT;
+    const RS: u16 = VK_RSHIFT;
+    const C: u16 = VK_LCONTROL;
+    const W: u16 = 0x57;
+    const TAB: u16 = 0x09;
+
+    /// Runs "+X" (down) / "-X" (up) steps 10 ms apart, returns switches and masks.
+    fn run(steps: &[(u16, bool)]) -> (usize, usize) {
+        let mut c = Chord::new();
+        let (mut sw, mut mask) = (0, 0);
+        for (i, &(vk, down)) in steps.iter().enumerate() {
+            match c.key(vk, down, i as u64 * 10) {
+                Action::Switch => sw += 1,
+                Action::Mask => mask += 1,
+                Action::None => {}
+            }
+        }
+        (sw, mask)
+    }
+    fn d(vk: u16) -> (u16, bool) {
+        (vk, true)
+    }
+    fn u(vk: u16) -> (u16, bool) {
+        (vk, false)
+    }
+
+    #[test]
+    fn together() {
+        assert_eq!(run(&[d(A), d(S), u(S), u(A)]).0, 1);
+        assert_eq!(run(&[d(S), d(A), u(A), u(S)]).0, 1);
+        assert_eq!(run(&[d(A), d(S), u(A), u(S)]).0, 1);
+    }
+
+    #[test]
+    fn hold_shift_tap_alt_switches_each_tap_and_masks() {
+        assert_eq!(
+            run(&[d(S), d(A), u(A), d(A), u(A), d(A), u(A), u(S)]),
+            (3, 3)
+        );
+    }
+
+    #[test]
+    fn hold_alt_tap_shift_switches_each_tap_without_mask() {
+        assert_eq!(run(&[d(A), d(S), u(S), d(RS), u(RS), u(A)]), (2, 0));
+    }
+
+    #[test]
+    fn right_alt_and_right_shift() {
+        assert_eq!(run(&[d(RA), d(RS), u(RS), u(RA)]).0, 1);
+    }
+
+    #[test]
+    fn new_key_cancels() {
+        assert_eq!(run(&[d(A), d(S), d(TAB), u(TAB), u(S), u(A)]).0, 0);
+    }
+
+    #[test]
+    fn ctrl_blocks() {
+        assert_eq!(run(&[d(C), d(A), d(S), u(S), u(A), u(C)]).0, 0);
+        assert_eq!(run(&[d(A), d(S), d(C), u(C), u(S), u(A)]).0, 0);
+    }
+
+    #[test]
+    fn lone_keys_do_nothing() {
+        assert_eq!(run(&[d(S), u(S), d(A), u(A)]), (0, 0));
+    }
+
+    #[test]
+    fn key_held_before_chord_does_not_block() {
+        assert_eq!(run(&[d(W), d(A), d(S), u(S), u(A), u(W)]).0, 1);
+    }
+
+    #[test]
+    fn auto_repeat_of_held_key_does_not_cancel() {
+        // W held in a game keeps sending key-downs.
+        assert_eq!(
+            run(&[d(W), d(A), d(W), d(S), d(W), u(S), d(W), u(A), u(W)]).0,
+            1
+        );
+    }
+
+    #[test]
+    fn auto_repeat_of_alt_or_shift_keeps_chord() {
+        assert_eq!(run(&[d(S), d(A), d(A), d(A), d(S), u(A), u(S)]), (1, 1));
+    }
+
+    #[test]
+    fn both_shifts_then_alt() {
+        assert_eq!(run(&[d(S), d(RS), u(RS), d(A), u(A), u(S)]).0, 1);
+    }
+
+    #[test]
+    fn mask_key_is_ignored() {
+        assert_eq!(run(&[d(S), d(A), d(VK_MASK), u(VK_MASK), u(A), u(S)]).0, 1);
+    }
+
+    #[test]
+    fn generic_codes_from_injected_events() {
+        assert_eq!(
+            run(&[d(VK_MENU), d(VK_SHIFT), u(VK_SHIFT), u(VK_MENU)]).0,
+            1
+        );
+        assert_eq!(
+            run(&[d(VK_CONTROL), d(A), d(S), u(S), u(A), u(VK_CONTROL)]).0,
+            0
+        );
+    }
+
+    #[test]
+    fn duplicate_events_are_harmless() {
+        // While the hook is being reinstalled both hooks see each event.
+        assert_eq!(run(&[d(A), d(A), d(S), d(S), u(S), u(S), u(A), u(A)]).0, 1);
+    }
+
+    #[test]
+    fn resync_drops_lost_key_up() {
+        let mut c = Chord::new();
+        c.key(C, true, 0); // Ctrl's key-up gets lost
+        c.resync(1000, |_| false);
+        assert_eq!(c.held_count(), 0);
+        c.key(A, true, 1010);
+        c.key(S, true, 1020);
+        assert_eq!(c.key(S, false, 1030), Action::Switch);
+    }
+
+    #[test]
+    fn resync_keeps_fresh_and_held_keys() {
+        let mut c = Chord::new();
+        c.key(A, true, 0);
+        c.key(S, true, 900);
+        c.resync(1000, |vk| vk == A);
+        assert_eq!(c.held_count(), 2);
+        assert!(c.armed());
+    }
+
+    #[test]
+    fn resync_disarms_when_chord_keys_are_gone() {
+        let mut c = Chord::new();
+        c.key(A, true, 0);
+        c.key(S, true, 0);
+        c.resync(1000, |_| false);
+        assert!(!c.armed());
+        assert_eq!(c.key(A, false, 1010), Action::None);
+    }
+}

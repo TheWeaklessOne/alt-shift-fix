@@ -1,0 +1,64 @@
+name: build
+
+on:
+  push:
+    branches: [main, rust-rewrite]
+    tags: ['v*']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    permissions:
+      contents: write   # draft release on tags
+      actions: read     # SignPath reads the uploaded artifact
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check
+        run: |
+          rustup update stable
+          cargo clippy --release --locked -- -D warnings
+          cargo test --release --locked
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - id: upload-unsigned
+        uses: actions/upload-artifact@v4
+        with:
+          name: alt-shift-fix-unsigned
+          path: target/release/alt-shift-fix.exe
+          if-no-files-found: error
+
+      # Signing through SignPath Foundation (free for open source). Runs only
+      # for version tags and once the SignPath project is set up: repository
+      # variable SIGNPATH_ORGANIZATION_ID and secret SIGNPATH_API_TOKEN.
+      - id: sign
+        if: startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_ORGANIZATION_ID != ''
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: alt-shift-fix
+          signing-policy-slug: release-signing
+          github-artifact-id: ${{ steps.upload-unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed
+
+      # Draft release: the maintainer checks it and publishes it by hand.
+      - name: Draft release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $exe = if (Test-Path signed/alt-shift-fix.exe) { 'signed/alt-shift-fix.exe' } else { 'target/release/alt-shift-fix.exe' }
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item $exe dist/alt-shift-fix.exe
+          $hash = (Get-FileHash dist/alt-shift-fix.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  alt-shift-fix.exe" | Set-Content dist/SHA256SUMS.txt
+          gh release create $env:GITHUB_REF_NAME dist/alt-shift-fix.exe dist/SHA256SUMS.txt --draft --generate-notes

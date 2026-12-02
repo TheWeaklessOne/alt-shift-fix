@@ -1,3 +1,4 @@
 *.log
 original-hotkeys.json
 dist/
+/target
