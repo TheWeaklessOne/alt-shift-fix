@@ -66,7 +66,7 @@ The installer:
 
 - copies the script to `%LOCALAPPDATA%\AltShiftFix`;
 - saves your current language hotkey settings so the uninstaller can restore them;
-- adds an `Alt+Shift fix` shortcut to your Startup folder and starts the script.
+- registers a per-user scheduled task `alt-shift-fix` that starts the script when you sign in, and starts it now. (Version 1.0.0 used a Startup-folder shortcut, which Windows can run minutes after sign-in; the installer removes it.)
 
 When it prints `Running.`, press Alt and Shift together a few times in any text field.
 
@@ -78,11 +78,11 @@ Run `uninstall.ps1` from the release folder, or:
 powershell -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\alt-shift-fix\uninstall.ps1"
 ```
 
-It stops the script, removes the shortcut and the `AltShiftFix` folder, and gives Alt+Shift back to Windows with your previous settings. Other AutoHotkey scripts are not touched.
+It stops the script, removes the scheduled task and the `AltShiftFix` folder, and gives Alt+Shift back to Windows with your previous settings. Other AutoHotkey scripts are not touched.
 
 ## Good to know
 
-- **The Windows hotkey stays off while the script is installed.** The script sets `HKCU\Keyboard Layout\Toggle` (`Hotkey`, `Language Hotkey`, `Layout Hotkey`) to `3` (not assigned) every time it starts, because both handling Alt+Shift would switch twice. This also turns off the Ctrl+Shift and grave-accent options in *Settings > Time & language > Typing > Advanced keyboard settings > Input language hot keys*. Win+Space keeps working.
+- **The Windows hotkey is off while the script runs.** The script sets `HKCU\Keyboard Layout\Toggle` (`Hotkey`, `Language Hotkey`, `Layout Hotkey`) to `3` (not assigned) when it starts, because both handling Alt+Shift would switch twice, and puts your previous values back when it exits, including at sign-out and shutdown. So right after sign-in, before the script has started, the Windows hotkey works as usual. This also turns off the Ctrl+Shift and grave-accent options in *Settings > Time & language > Typing > Advanced keyboard settings > Input language hot keys*. Win+Space keeps working.
 - **Right Alt on layouts with AltGr** (German, French, Polish and others): Windows reports AltGr as Ctrl+Alt, so AltGr+Shift does not switch, just like the Windows hotkey. Use the left Alt.
 - **Shift+Alt+drag** (column selection in VS Code and other editors) switches the layout when you let go, as Windows does. The script has no mouse hook on purpose: with a high polling-rate mouse it would sit on every movement.
 - **Games with anti-cheat:** the script only reads keys and never sends game input, but some anti-cheat systems dislike AutoHotkey running at all. Check your game's rules.
@@ -121,4 +121,4 @@ alt-shift-fix: маленький скрипт на AutoHotkey v2, которы�
 
 Установка: поставьте [AutoHotkey v2](https://www.autohotkey.com/) (`winget install AutoHotkey.AutoHotkey`, папка по умолчанию), затем скачайте архив из [Releases](https://github.com/TheWeaklessOne/alt-shift-fix/releases/latest) и запустите `install.ps1` или вставьте в PowerShell команду из раздела [Install](#install). Удаление: `uninstall.ps1`, он вернёт прежние настройки Windows.
 
-Пока скрипт установлен, системные сочетания для смены языка (включая Ctrl+Shift и Ё) выключены, Win+Space работает. Правый Alt на раскладках с AltGr не переключает, как и в самой Windows.
+Пока скрипт работает, системные сочетания для смены языка (включая Ctrl+Shift и Ё) выключены, Win+Space работает. При выходе скрипт возвращает их обратно. Запускается он задачей планировщика сразу при входе в систему. Правый Alt на раскладках с AltGr не переключает, как и в самой Windows.

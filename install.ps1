@@ -1,8 +1,10 @@
 # Installs alt-shift-fix for the current user. No administrator rights needed.
 # - copies alt-shift-fix.ahk to %LOCALAPPDATA%\AltShiftFix
 # - remembers the current Windows language hotkey settings (uninstall.ps1 puts them back)
-# - adds a shortcut to the Startup folder and starts the script
-# The script itself turns the Windows Alt+Shift hotkey off when it starts.
+# - registers a per-user task that starts the script at sign-in, and starts it now
+#   (items in the Startup folder can start minutes after sign-in)
+# The script turns the Windows Alt+Shift hotkey off while it runs and gives it
+# back when it exits.
 [CmdletBinding()]
 param(
     [switch]$NoStart   # install without starting it now
@@ -15,6 +17,7 @@ $script = Join-Path $dest 'alt-shift-fix.ahk'
 $state = Join-Path $dest 'original-hotkeys.json'
 $startup = [Environment]::GetFolderPath('Startup')
 $shortcut = Join-Path $startup 'Alt+Shift fix.lnk'
+$taskName = 'alt-shift-fix'
 $toggleKey = 'HKCU:\Keyboard Layout\Toggle'
 $toggleNames = 'Hotkey', 'Language Hotkey', 'Layout Hotkey'
 
@@ -58,20 +61,44 @@ if (-not (Test-Path $state)) {
 
 Copy-Item $source $script -Force
 
-$shell = New-Object -ComObject WScript.Shell
-$link = $shell.CreateShortcut($shortcut)
-$link.TargetPath = $ahk
-$link.Arguments = '"' + $script + '"'
-$link.WorkingDirectory = $dest
-$link.Description = 'Alt+Shift keyboard layout switch (alt-shift-fix)'
-$link.Save()
+# Start at sign-in with a per-user scheduled task: Startup-folder items can
+# start minutes later. The task runs plain AutoHotkey64.exe, because the task
+# service cannot start the UI Access build directly; the script hands itself
+# over to AutoHotkey64_UIA.exe. The Startup shortcut is only a fallback.
+$plainAhk = Join-Path (Split-Path $ahk) 'AutoHotkey64.exe'
+$taskOk = $false
+try {
+    $user = "$env:USERDOMAIN\$env:USERNAME"
+    $action = New-ScheduledTaskAction -Execute $plainAhk -Argument ('"' + $script + '"') -WorkingDirectory $dest
+    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
+    $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+    $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries `
+        -DontStopIfGoingOnBatteries -StartWhenAvailable
+    Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal `
+        -Settings $settings -Description 'Alt+Shift keyboard layout switch (alt-shift-fix)' -Force | Out-Null
+    $taskOk = $true
+} catch {
+    Write-Host "Could not register the sign-in task ($($_.Exception.Message)); using the Startup folder instead." -ForegroundColor Yellow
+}
 
-Write-Host "Installed to $dest"
-Write-Host "Starts with Windows via $shortcut"
+if ($taskOk) {
+    if (Test-Path $shortcut) { Remove-Item $shortcut -Force }   # left by v1.0.0
+    Write-Host "Installed to $dest"
+    Write-Host "Starts at sign-in via the scheduled task '$taskName'"
+} else {
+    $link = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut)
+    $link.TargetPath = $ahk
+    $link.Arguments = '"' + $script + '"'
+    $link.WorkingDirectory = $dest
+    $link.Description = 'Alt+Shift keyboard layout switch (alt-shift-fix)'
+    $link.Save()
+    Write-Host "Installed to $dest"
+    Write-Host "Starts with Windows via $shortcut"
+}
 
 if ($NoStart) { return }
 
-# #SingleInstance Force in the script replaces a copy that is already running.
+# The script closes a copy that is already running before it starts.
 Start-Process $ahk -ArgumentList ('"' + $script + '"')
 Start-Sleep -Seconds 2
 

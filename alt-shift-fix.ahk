@@ -1,5 +1,5 @@
 #Requires AutoHotkey v2.0
-#SingleInstance Force
+#SingleInstance Off   ; handled below: the built-in prompt would show a window
 #NoTrayIcon
 #Warn All, Off
 
@@ -23,8 +23,9 @@ LogError(e, mode) {
 ; - Ctrl or Win held blocks it, so Ctrl+Alt+Shift shortcuts are left alone.
 ; Run with /debug to log events to alt-shift-fix.log next to the script.
 
-; A double-clicked .ahk starts plain AutoHotkey64.exe, which #SingleInstance
-; cannot replace while the UI Access copy runs; two hooks would switch twice.
+; The script must run under AutoHotkey64_UIA.exe so it can switch layouts in
+; windows run as administrator. A plain AutoHotkey64.exe start (double-click,
+; logon task) hands over to the UIA build and quits.
 if !InStr(A_AhkPath, "_UIA") {
     args := ""
     for a in A_Args
@@ -33,8 +34,23 @@ if !InStr(A_AhkPath, "_UIA") {
     ExitApp
 }
 
-; uninstall.ps1 starts the script with /exit: #SingleInstance Force has already
-; closed the running copy, so this one only has to quit.
+; One copy at a time: ask any other copy of this script to quit (its OnExit
+; runs) and wait for it. #SingleInstance Force would do the same but may show
+; a prompt when it cannot close the other copy.
+CloseOtherCopies() {
+    DetectHiddenWindows(true)
+    SetTitleMatchMode(3)
+    title := A_ScriptFullPath " - AutoHotkey v" A_AhkVersion
+    for hwnd in WinGetList(title " ahk_class AutoHotkey") {
+        if (hwnd = A_ScriptHwnd)
+            continue
+        try PostMessage(0x111, 65405, 0, , hwnd)   ; WM_COMMAND, ID_FILE_EXIT
+        try WinWaitClose(hwnd, , 5)
+    }
+}
+CloseOtherCopies()
+
+; uninstall.ps1 starts the script with /exit to stop the running copy.
 if (A_Args.Length && A_Args[1] = "/exit")
     ExitApp
 
@@ -42,6 +58,9 @@ DEBUG := A_Args.Length && A_Args[1] = "/debug"
 LOG_FILE := A_ScriptDir "\alt-shift-fix.log"
 
 DisableSystemHotkey()
+; Give Alt+Shift back to Windows whenever the script stops (sign-out, shutdown,
+; uninstall), so after the next sign-in it works before the script has started.
+OnExit(RestoreSystemHotkey)
 
 VK_LSHIFT := 0xA0, VK_RSHIFT := 0xA1, VK_LALT := 0xA4, VK_RALT := 0xA5
 BLOCKERS := Map(0xA2, "LCtrl", 0xA3, "RCtrl", 0x5B, "LWin", 0x5C, "RWin")
@@ -80,6 +99,22 @@ DisableSystemHotkey() {
     }
     if changed
         DllCall("SystemParametersInfo", "UInt", 0x5B, "UInt", 0, "Ptr", 0, "UInt", 2)  ; SPI_SETLANGTOGGLE
+}
+
+; Put back the values install.ps1 recorded in original-hotkeys.json, or the
+; Windows defaults (values removed) when there is no record.
+RestoreSystemHotkey(*) {
+    key := "HKCU\Keyboard Layout\Toggle"
+    saved := ""
+    try saved := FileRead(A_ScriptDir "\original-hotkeys.json")
+    for name in ["Hotkey", "Language Hotkey", "Layout Hotkey"] {
+        if RegExMatch(saved, '"' name '"\s*:\s*"([^"]*)"', &m) {
+            try RegWrite(m[1], "REG_SZ", key, name)
+        } else {
+            try RegDelete(key, name)
+        }
+    }
+    DllCall("SystemParametersInfo", "UInt", 0x5B, "UInt", 0, "Ptr", 0, "UInt", 2)
 }
 
 IsAlt(vk) => vk = VK_LALT || vk = VK_RALT
@@ -183,4 +218,7 @@ SwitchLayout() {
     if DEBUG
         try DebugLog(Format("switch {:X} -> {:X} in {}", cur & 0xFFFF, next & 0xFFFF, WinGetProcessName(hwnd)))
     PostMessage(0x50, 0, next, target)  ; WM_INPUTLANGCHANGEREQUEST
+    if DEBUG
+        SetTimer(() => DebugLog(Format("result {:X} (wanted {:X})"
+            , DllCall("GetKeyboardLayout", "UInt", tid, "Ptr") & 0xFFFF, next & 0xFFFF)), -300)
 }

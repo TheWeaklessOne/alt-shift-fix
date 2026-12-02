@@ -1,6 +1,6 @@
 # Removes alt-shift-fix and gives the Alt+Shift hotkey back to Windows.
 # - stops the running script
-# - removes the Startup shortcut and %LOCALAPPDATA%\AltShiftFix
+# - removes the sign-in task (or Startup shortcut) and %LOCALAPPDATA%\AltShiftFix
 # - restores the language hotkey settings recorded by install.ps1
 #   (or the Windows defaults if there is no record)
 [CmdletBinding()]
@@ -14,8 +14,8 @@ $shortcut = Join-Path ([Environment]::GetFolderPath('Startup')) 'Alt+Shift fix.l
 $toggleKey = 'HKCU:\Keyboard Layout\Toggle'
 $toggleNames = 'Hotkey', 'Language Hotkey', 'Layout Hotkey'
 
-# Stop the script: a new copy started with /exit replaces the running one
-# (#SingleInstance Force) and quits. Other AutoHotkey scripts are not touched.
+# Stop the script: a new copy started with /exit closes the running one and
+# quits. Other AutoHotkey scripts are not touched.
 $ahk = $null
 if (Test-Path $shortcut) {
     $ahk = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut).TargetPath
@@ -29,6 +29,9 @@ if ((Test-Path $script) -and (Test-Path $ahk)) {
 }
 
 if (Test-Path $shortcut) { Remove-Item $shortcut -Force }
+if (Get-ScheduledTask -TaskName 'alt-shift-fix' -ErrorAction SilentlyContinue) {
+    Unregister-ScheduledTask -TaskName 'alt-shift-fix' -Confirm:$false
+}
 
 # Restore the hotkey settings. A value recorded as null did not exist before.
 $original = $null
