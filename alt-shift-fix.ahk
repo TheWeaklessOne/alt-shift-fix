@@ -62,6 +62,9 @@ DisableSystemHotkey()
 ; uninstall), so after the next sign-in it works before the script has started.
 OnExit(RestoreSystemHotkey)
 
+; vkE8 is unassigned; the script sends it as a mask key and must not see it
+; as "another key pressed", which would cancel the chord it was sent for.
+VK_MASK := 0xE8
 VK_LSHIFT := 0xA0, VK_RSHIFT := 0xA1, VK_LALT := 0xA4, VK_RALT := 0xA5
 BLOCKERS := Map(0xA2, "LCtrl", 0xA3, "RCtrl", 0x5B, "LWin", 0x5C, "RWin")
 
@@ -133,7 +136,7 @@ BlockerDown() {
 KeyDown(ih, vk, sc) {
     global armed
     Critical
-    if !vk
+    if (!vk || vk = VK_MASK)
         return
     DebugLog(Format("down vk={:X} sc={:X}", vk, sc))
     if IsTracked(vk)
@@ -153,7 +156,7 @@ KeyDown(ih, vk, sc) {
 KeyUp(ih, vk, sc) {
     global armed
     Critical
-    if !vk
+    if (!vk || vk = VK_MASK)
         return
     DebugLog(Format("up   vk={:X} sc={:X}", vk, sc))
     if held.Has(vk)

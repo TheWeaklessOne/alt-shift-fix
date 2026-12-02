@@ -76,6 +76,6 @@ Brittle constants: virtual-key codes `0xA0/0xA1` (Shift), `0xA4/0xA5` (Alt), blo
 ## Develop and release
 
 1. Edit `alt-shift-fix.ahk`. Validate without running: `& "$env:ProgramFiles\AutoHotkey\v2\AutoHotkey64.exe" /ErrorStdOut /validate .\alt-shift-fix.ahk` (exit code 0).
-2. Start it hidden with `/debug`, send one harmless key (F24), confirm no window and no error log, then run `tests/scenarios.ps1`.
+2. Start it hidden with `/debug`, send one harmless key (F24), confirm no window and no error log, then run `tests/scenarios.ps1` twice: alone, and with a second AutoHotkey script running that has a keyboard hotkey (for example `$#+s::Send "{PrintScreen}"`). A second hook changes which injected keys this script sees; v1.0.0 broke only in that setup.
 3. Test `install.ps1` → `install.ps1` again → `uninstall.ps1` and check that the `Toggle` values return to what they were.
 4. Release: zip `alt-shift-fix.ahk`, `install.ps1`, `uninstall.ps1`, `README.md`, `AGENTS.md`, `LICENSE`, `tests/` as `alt-shift-fix-vX.Y.Z.zip`, write `SHA256SUMS.txt`, `gh release create vX.Y.Z`.

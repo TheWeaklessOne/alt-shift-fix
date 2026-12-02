@@ -93,7 +93,7 @@ It stops the script, removes the scheduled task and the `AltShiftFix` folder, an
 On Windows 11 25H2 (build 26200), AutoHotkey 2.0.32, English (US) and Russian layouts:
 
 - With synthetic key events (`SendInput`), the Windows hotkey missed 3 of 72 simultaneous presses, and switching through Win+Space missed 9 of 50. By hand it failed much more often; this test only shows the fault is in Windows, not in the keyboard.
-- The script passes all 12 scenarios in [tests/scenarios.ps1](tests/scenarios.ps1): the table above plus both Shift keys and right Alt.
+- The script passes all 12 scenarios in [tests/scenarios.ps1](tests/scenarios.ps1): the table above plus both Shift keys and right Alt. Since v1.0.1 they also run with a second AutoHotkey script active: in v1.0.0 another script's keyboard hook made this one see its own mask key as a new key press, so fast presses where Shift went down first were dropped.
 - A couple of days of everyday typing and gaming on the author's PC. The Windows fault showed up the same way on two different keyboards before that.
 - `install.ps1` and `uninstall.ps1`: install, reinstall and uninstall, checking that the original hotkey settings come back.
 
