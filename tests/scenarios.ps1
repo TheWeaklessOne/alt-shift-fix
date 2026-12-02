@@ -1,7 +1,7 @@
-# Synthetic chord tests for alt-shift-fix.
+# Synthetic chord tests for alt-shift-fix (run it while alt-shift-fix runs).
 # Sends Alt/Shift/Ctrl/F23/F24 key events with SendInput to the foreground window
 # (normally the console you run this from) and checks how its keyboard layout
-# changes. Needs exactly two layouts installed and the script running.
+# changes. Needs exactly two layouts installed. A scenario during which the foreground window changes is skipped.
 # Usage:  .\tests\scenarios.ps1 [-Rounds 3] [-Settle 400]
 # Do not touch the keyboard while it runs. Each scenario ends with every key released.
 param([int]$Rounds = 3, [int]$Settle = 250)
@@ -17,10 +17,11 @@ public static class K {
   [DllImport("user32.dll")] public static extern IntPtr GetKeyboardLayout(uint tid);
   public static INPUT Key(ushort vk, ushort sc, bool up) { var x = new INPUT(); x.type = 1; x.ki.wVk = vk; x.ki.wScan = sc; x.ki.dwFlags = up ? 2u : 0u; return x; }
   public static void Send(params INPUT[] a) { SendInput((uint)a.Length, a, Marshal.SizeOf(typeof(INPUT))); }
+  public static IntPtr Fg() { return GetForegroundWindow(); }
   public static long Layout() { var h = GetForegroundWindow(); return GetKeyboardLayout(GetWindowThreadProcessId(h, IntPtr.Zero)).ToInt64() & 0xFFFF; }
 }
 "@
-$keys = @{ A=@(0xA4,0x38); S=@(0xA0,0x2A); R=@(0xA1,0x36); C=@(0xA2,0x1D); X=@(0x87,0x76); Y=@(0x86,0x6E); B=@(0xA5,0x38) }  # LAlt, LShift, RShift, LCtrl, F24
+$keys = @{ A=@(0xA4,0x38); S=@(0xA0,0x2A); R=@(0xA1,0x36); C=@(0xA2,0x1D); X=@(0x87,0x76); Y=@(0x86,0x6E); B=@(0xA5,0x38) }  # A=LAlt S=LShift R=RShift C=LCtrl X=F24 Y=F23 B=RAlt
 function D($k) { [K]::Key($keys[$k][0], $keys[$k][1], $false) }
 function U($k) { [K]::Key($keys[$k][0], $keys[$k][1], $true) }
 function W { Start-Sleep -Milliseconds $Settle }
@@ -39,10 +40,10 @@ $scen = [ordered]@{
   'RAlt+Shift'               = @(@('+B','+S'), @('-S','-B'), 1)
   'both Shifts, RShift up, tap Alt' = @(@('+S'), @('+R'), @('-R'), @('+A'), @('-A'), 'chk1', @('-S'), 1)
 }
-$fail = 0
+$fail = 0; $skip = 0
 foreach ($r in 1..$Rounds) {
   foreach ($name in $scen.Keys) {
-    $steps = $scen[$name]; $base = [K]::Layout(); $seen = 0; $prev = $base; $notes = @()
+    $steps = $scen[$name]; $fg = [K]::Fg(); $base = [K]::Layout(); $seen = 0; $prev = $base; $notes = @()
     foreach ($st in $steps) {
       if ($st -is [array]) {
         $batch = foreach ($k in $st) { if ($k[0] -eq '+') { D $k.Substring(1) } else { U $k.Substring(1) } }
@@ -53,10 +54,11 @@ foreach ($r in 1..$Rounds) {
       } else {
         W; $now = [K]::Layout(); if ($now -ne $prev) { $seen++; $prev = $now }
         $expectOdd = $st % 2; $actualOdd = [int]($now -ne $base)
-        if ($expectOdd -ne $actualOdd -or $notes) { $fail++; "FAIL r$r $name : expected $st switches, layout {0:X4}->{1:X4} $($notes -join ',')" -f $base, $now }
+        if ([K]::Fg() -ne $fg) { $skip++; "SKIP r$r $name : the foreground window changed" }
+        elseif ($expectOdd -ne $actualOdd -or $notes) { $fail++; "FAIL r$r $name : expected $st switches, layout {0:X4}->{1:X4} $($notes -join ',')" -f $base, $now }
       }
     }
   }
 }
-"done: $fail failures over $Rounds rounds x $($scen.Count) scenarios"
+"done: $fail failures, $skip skipped over $Rounds rounds x $($scen.Count) scenarios"
 

@@ -40,14 +40,17 @@ pub fn debug_enabled() -> bool {
     DEBUG.load(Ordering::Relaxed)
 }
 
+/// A log over this size is moved to <name>.log.old and started again.
+const MAX_LOG: u64 = 1024 * 1024;
+
 fn append(file: &str, line: &str) {
     let dir = data_dir();
     let _ = fs::create_dir_all(&dir);
-    if let Ok(mut f) = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join(file))
-    {
+    let path = dir.join(file);
+    if fs::metadata(&path).is_ok_and(|m| m.len() > MAX_LOG) {
+        let _ = fs::rename(&path, path.with_extension("log.old"));
+    }
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
         let _ = writeln!(f, "{} {}", timestamp(), line);
     }
 }

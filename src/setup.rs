@@ -138,7 +138,10 @@ fn current_user() -> String {
     }
 }
 
-/// Task definition. Priority 4 = normal: the default (7) starts the program
+/// Task definition. It starts the program at sign-in, and also at unlock and
+/// every 5 minutes so a copy that died comes back; `run --ensure` exits at once
+/// when a copy is running, and IgnoreNew skips the start while the task's own
+/// copy runs. Priority 4 = normal: the default (7) starts the program
 /// below normal priority, and a starved hook gets skipped by Windows under load.
 fn task_xml(exe: &Path, mode: Mode) -> String {
     let user = xml_escape(&current_user());
@@ -148,7 +151,11 @@ fn task_xml(exe: &Path, mode: Mode) -> String {
         r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo><Description>Alt+Shift keyboard layout switch (alt-shift-fix)</Description></RegistrationInfo>
-  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId></LogonTrigger></Triggers>
+  <Triggers>
+    <LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId></LogonTrigger>
+    <SessionStateChangeTrigger><Enabled>true</Enabled><StateChange>SessionUnlock</StateChange><UserId>{user}</UserId></SessionStateChangeTrigger>
+    <TimeTrigger><Enabled>true</Enabled><StartBoundary>2026-01-01T00:00:00</StartBoundary><Repetition><Interval>PT5M</Interval><StopAtDurationEnd>false</StopAtDurationEnd></Repetition></TimeTrigger>
+  </Triggers>
   <Principals><Principal id="Author"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>{level}</RunLevel></Principal></Principals>
   <Settings>
     <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
@@ -163,7 +170,7 @@ fn task_xml(exe: &Path, mode: Mode) -> String {
     <Priority>4</Priority>
     <IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd><RestartOnIdle>false</RestartOnIdle></IdleSettings>
   </Settings>
-  <Actions Context="Author"><Exec><Command>{exe}</Command><Arguments>run</Arguments></Exec></Actions>
+  <Actions Context="Author"><Exec><Command>{exe}</Command><Arguments>run --ensure</Arguments></Exec></Actions>
 </Task>
 "#
     )

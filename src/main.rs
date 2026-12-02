@@ -33,7 +33,7 @@ alt-shift-fix: reliable Alt+Shift keyboard layout switching
   alt-shift-fix install [--user]   install for this user and start (admin mode when you are an administrator)
   alt-shift-fix uninstall          stop, remove, and give Alt+Shift back to Windows
   alt-shift-fix status             show what is installed and running
-  alt-shift-fix stop               stop the running copy (it starts again at next sign-in)
+  alt-shift-fix stop               stop the running copy (it starts again within 5 minutes or at sign-in)
   alt-shift-fix run [--debug]      run in this session (the sign-in task does this)
 
 Started without arguments (double-click), it installs and shows the result.";
@@ -69,6 +69,16 @@ fn main() {
     let command = args.first().map(String::as_str).unwrap_or("");
 
     if command == "run" {
+        // The sign-in task also fires on unlock and every 5 minutes to
+        // restart a copy that died; with --ensure it leaves a running copy
+        // alone (one started by hand with --debug, for example).
+        if has("--ensure")
+            && instance::windows()
+                .iter()
+                .any(|x| x.class == instance::CLASS)
+        {
+            std::process::exit(0);
+        }
         log::set_debug(has("--debug"));
         std::process::exit(app::run());
     }

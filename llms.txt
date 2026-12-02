@@ -1,8 +1,8 @@
 # alt-shift-fix
 
-> AutoHotkey v2 script that fixes unreliable Alt+Shift keyboard layout (input language) switching on Windows 11, where pressing Alt and Shift at the same moment is often ignored. It disables the Windows hotkey and switches layouts itself with the same rules, per user, with no window.
+> Native Windows program (Rust, one exe) that fixes unreliable Alt+Shift keyboard layout (input language) switching on Windows 11, where pressing Alt and Shift at the same moment is often ignored. It disables the Windows hotkey and switches layouts itself with the same rules, with no window.
 
 - [AGENTS.md](https://github.com/TheWeaklessOne/alt-shift-fix/blob/main/AGENTS.md): install procedure, verification, troubleshooting and safety rules for AI agents
 - [README.md](https://github.com/TheWeaklessOne/alt-shift-fix/blob/main/README.md): description, install and uninstall for people, limits, test results
-- [alt-shift-fix.ahk](https://github.com/TheWeaklessOne/alt-shift-fix/blob/main/alt-shift-fix.ahk): the script
-- [Releases](https://github.com/TheWeaklessOne/alt-shift-fix/releases/latest): zip with SHA256SUMS.txt
+- [src/chord.rs](https://github.com/TheWeaklessOne/alt-shift-fix/blob/main/src/chord.rs): the chord rules
+- [Releases](https://github.com/TheWeaklessOne/alt-shift-fix/releases/latest): alt-shift-fix.exe with SHA256SUMS.txt

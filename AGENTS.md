@@ -2,80 +2,82 @@
 
 ## What this is
 
-An AutoHotkey v2 script that replaces the Windows input-language hotkey **Left/Right Alt + Shift**. Windows 11 misses many presses where both keys go down at the same moment (reported since 2024, not fixed by Microsoft). The script turns the Windows hotkey off (`HKCU\Keyboard Layout\Toggle` values set to `"3"`) and switches layouts itself by posting `WM_INPUTLANGCHANGEREQUEST` (0x50) to the focused window. Per-user install, no administrator rights, no window, no tray icon.
+A native Windows program (Rust, one exe, no runtime dependencies) that replaces the Windows input-language hotkey **Left/Right Alt + Shift**. Windows 11 misses many presses where both keys go down at the same moment (reported since 2024, not fixed by Microsoft). The program turns the Windows hotkey off (`HKCU\Keyboard Layout\Toggle` values set to `"3"`) and switches layouts itself by posting `WM_INPUTLANGCHANGEREQUEST` (0x50) to the focused window. No window, no tray icon, no network access.
 
-Status: v1.0.1. Verified on Windows 11 25H2 build 26200 with AutoHotkey 2.0.32 and the en-US + ru layouts (synthetic `SendInput` scenarios plus a couple of days of real use). Windows 10 is not tested.
+Status: v2.0.0 (Rust). Versions 1.x were an AutoHotkey v2 script; `install` removes them. Verified on Windows 11 25H2 build 26200 with the en-US + ru layouts. Windows 10 is not tested. Release builds are not code-signed until the SignPath Foundation application is approved ([CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md)).
 
 ## Facts an installer needs
 
 | Item | Value |
 |---|---|
-| Runtime | AutoHotkey v2.0.x, installed per machine in the default folder. The script must run under `AutoHotkey64_UIA.exe` (UI Access build, only created when AutoHotkey is installed under Program Files). Default path: `C:\Program Files\AutoHotkey\v2\AutoHotkey64_UIA.exe`. Install dir is also in `HKLM\SOFTWARE\AutoHotkey` → `InstallDir`. |
-| Install AutoHotkey | `winget install AutoHotkey.AutoHotkey` (ask the user first) |
-| Files written | `%LOCALAPPDATA%\AltShiftFix\alt-shift-fix.ahk`, `%LOCALAPPDATA%\AltShiftFix\original-hotkeys.json`, per-user scheduled task `alt-shift-fix` (at sign-in; runs plain `AutoHotkey64.exe`, which hands over to the UIA build). Fallback when the task cannot be registered: Startup shortcut `Alt+Shift fix.lnk`. v1.0.0 used that shortcut; the installer removes it. |
-| Files the script may write | `%LOCALAPPDATA%\AltShiftFix\alt-shift-fix.errors.log` (only on errors), `alt-shift-fix.log` (only with `/debug`) |
-| Registry | `HKCU\Keyboard Layout\Toggle`: `Hotkey`, `Language Hotkey`, `Layout Hotkey` = `"3"` (REG_SZ) while the script runs. It sets them at start and restores the values from `original-hotkeys.json` (or removes them) on exit, then calls `SystemParametersInfo(SPI_SETLANGTOGGLE)`. |
-| Needs from the user | consent to install AutoHotkey if missing; nothing else |
-| Process | `AutoHotkey64_UIA.exe` with the script path as argument. Its command line may be unreadable from a normal process (UI Access); do not identify it by command line. |
+| Download | `alt-shift-fix.exe` and `SHA256SUMS.txt` from `https://github.com/TheWeaklessOne/alt-shift-fix/releases/latest` |
+| Install modes | **admin** (default when the user is an administrator): `C:\Program Files\alt-shift-fix\alt-shift-fix.exe`, scheduled task with RunLevel HighestAvailable, one UAC prompt at install. **user** (standard users, or `install --user`): `%LOCALAPPDATA%\Programs\alt-shift-fix\alt-shift-fix.exe`, normal rights; Alt+Shift does not switch while an elevated window is in front. |
+| Autostart | per-user scheduled task `alt-shift-fix`: triggers at sign-in, at unlock and every 5 minutes; action `alt-shift-fix.exe run --ensure`, which exits at once when a copy is running. Task priority 4 (normal). |
+| Registry | `HKCU\Keyboard Layout\Toggle`: `Hotkey`, `Language Hotkey`, `Layout Hotkey` = `"3"` while it runs. The user's values are recorded once in `HKCU\Software\alt-shift-fix\OriginalHotkeys` (a missing value means "was not set") and restored on exit, sign-out, shutdown and while the workstation is locked. |
+| Logs | `errors.log`, `debug.log` (only with `run --debug`; contains key codes) in `%LOCALAPPDATA%\alt-shift-fix`, or `<install dir>\logs` for an elevated (admin mode) copy. Rotated at 1 MB. |
+| Process | `alt-shift-fix.exe`, hidden window of class `AltShiftFix.Main`, mutex `Local\AltShiftFix.Instance`. An admin-mode copy runs elevated: a normal process cannot read its command line or end it, but can stop it with `alt-shift-fix.exe stop` (registered message `AltShiftFix.Exit`). |
+| Needs from the user | approval of the download, and of the UAC prompt in admin mode |
 
 ## Install procedure
 
-1. Preflight:
-   - `Test-Path "$env:ProgramFiles\AutoHotkey\v2\AutoHotkey64_UIA.exe"`. If false, tell the user AutoHotkey v2 is missing and ask before running `winget install AutoHotkey.AutoHotkey` (default scope and folder). Re-check afterwards.
-   - `Get-WinUserLanguageList` should list at least two keyboard layouts; with one there is nothing to switch.
-2. Get the files: either clone the repository or download the latest release zip and `SHA256SUMS.txt` from `https://github.com/TheWeaklessOne/alt-shift-fix/releases/latest`, check the hash, and unpack.
-3. Run `install.ps1` from the unpacked folder, for example:
-   `powershell -NoProfile -ExecutionPolicy Bypass -File <folder>\install.ps1`
-   (use `-NoStart` to install without starting).
-4. Verify: the installer prints `Running. The Windows Alt+Shift hotkey is off; the script switches layouts now.` and exits 0. Independently: `Get-Process AutoHotkey64_UIA` exists, the three `Toggle` values are `3`, and `%LOCALAPPDATA%\AltShiftFix\alt-shift-fix.errors.log` does not exist. Ask the user to press Alt and Shift together in a text field and confirm the layout changes.
-5. Tell the user how to uninstall (below) and that the Windows Ctrl+Shift / grave-accent language hotkeys are off while the script runs.
+1. Preflight: `Get-WinUserLanguageList` should list at least two keyboard layouts; with one there is nothing to switch.
+2. Download `alt-shift-fix.exe` and `SHA256SUMS.txt` from the latest release into a new empty folder, and check the SHA-256 (`Get-FileHash`). Then `Unblock-File` the exe.
+3. Run `& <folder>\alt-shift-fix.exe install | Out-Host` (pipe the output: PowerShell does not wait for a GUI-subsystem exe otherwise). Use `install --user` to avoid the UAC prompt and the elevated mode.
+4. Verify: it prints `Running. The Windows Alt+Shift hotkey is off; alt-shift-fix switches layouts now.` and exits 0. Independently: `alt-shift-fix.exe status | Out-Host` shows a pid, the three `Toggle` values are `"3"`, and no error log. Ask the user to press Alt and Shift together in a text field and confirm the layout changes.
+5. Tell the user how to uninstall (below) and that the Windows Ctrl+Shift / grave-accent language hotkeys are off while it runs.
 
 ## Operate
 
 | Goal | Command |
 |---|---|
-| Uninstall and restore Windows settings | `powershell -NoProfile -ExecutionPolicy Bypass -File <folder>\uninstall.ps1` |
-| Restart the script | run `install.ps1` again (it replaces the running copy) |
-| Stop without uninstalling | `& "$env:ProgramFiles\AutoHotkey\v2\AutoHotkey64_UIA.exe" "$env:LOCALAPPDATA\AltShiftFix\alt-shift-fix.ahk" /exit` |
-| Log every key event | stop it, then start the same command with `/debug` instead of `/exit`; read `alt-shift-fix.log` next to the script. Delete the log afterwards: it records key codes. |
-| Run the behaviour tests | with the script running and exactly two layouts: `.\tests\scenarios.ps1 -Rounds 3` from a PowerShell window; expect `done: 0 failures` |
+| Uninstall and restore Windows settings | `& "$env:ProgramFiles\alt-shift-fix\alt-shift-fix.exe" uninstall \| Out-Host` (user mode: `%LOCALAPPDATA%\Programs\alt-shift-fix\alt-shift-fix.exe`) |
+| Update | run `install` from the new exe; it stops the running copy and replaces the file |
+| State | `alt-shift-fix.exe status \| Out-Host` |
+| Stop for a while | `alt-shift-fix.exe stop` (the task starts it again within 5 minutes; uninstall to stop for good) |
+| Log every key event | `alt-shift-fix.exe stop`, then `alt-shift-fix.exe run --debug`; read `debug.log`; delete it afterwards, it records key codes. A copy started by hand runs with the rights of the caller. |
+| Unit tests | `cargo test` |
+| Behaviour tests | with it running and exactly two layouts: `.\tests\scenarios.ps1 -Rounds 3` from a PowerShell window in front; expect `0 failures` |
 
 ## Troubleshooting
 
 | Symptom | Likely cause | What to do |
 |---|---|---|
-| Alt+Shift does nothing at all | script not running while the Windows hotkey is still off (v1.0.0 after a reboot, or the process was killed) | check `Get-Process AutoHotkey64_UIA` and the `alt-shift-fix` task; run `install.ps1` again |
-| Every press seems ignored, indicator blinks | Windows hotkey back on, so both switch | check the `Toggle` values; restarting the script re-applies `3` |
-| Installer: `AutoHotkey64_UIA.exe not found` | AutoHotkey v1, a portable copy, or a non-default folder | install AutoHotkey v2 with the default options |
-| Works everywhere except one app | that app ignores `WM_INPUTLANGCHANGEREQUEST` (possible for Start menu search, some UWP or console windows) | record the app name; Win+Space still works there |
-| `alt-shift-fix.errors.log` appears | runtime error in the script; it was logged instead of shown | read the log, fix the script, keep the no-dialog rule |
+| Alt+Shift does nothing at all | not running while the Windows hotkey is still off (killed; it comes back within 5 minutes) | `status`; `schtasks /Run /TN alt-shift-fix` |
+| Every press seems ignored, indicator blinks | Windows hotkey back on, so both switch | it re-applies `"3"` within 30 s; `status` shows the values |
+| Works except in windows run as administrator | user-mode install | `install` as an administrator (without `--user`) |
+| Works everywhere except one app | that app ignores `WM_INPUTLANGCHANGEREQUEST` (possible for Start menu search, some UWP or console windows) | `run --debug`, three presses there; `debug.log` shows `switch` and `result` lines; Win+Space still works there |
+| `errors.log` appears | runtime error or a dropped hook (logged, never shown) | read it |
 | AltGr+Shift does not switch | layout with AltGr: Windows reports it as Ctrl+Alt | expected, same as Windows; use the left Alt |
+| SmartScreen warns about the exe | unsigned release | check the SHA-256, then *More info > Run anyway* |
 
 ## Safety rules for agents
 
-- The script runs on every key event. Never add `MsgBox`, `ToolTip`, `TrayTip` or anything else that shows a window, and keep `OnError(LogError)` returning 1. A bug that shows a dialog would show one per keystroke.
-- Test changes on the user's machine only with the script started hidden and stop it immediately if `MainWindowTitle` of the AutoHotkey process is non-empty or `alt-shift-fix.errors.log` appears.
-- `tests/scenarios.ps1` sends real key events to the foreground window. Do not run it while the user is typing or playing; check the foreground process first.
-- Never use `#SingleInstance Force` or `Prompt`: when it cannot close another copy (a UI Access copy) it shows a dialog. The script closes other copies itself in `CloseOtherCopies`.
-- Do not uninstall other AutoHotkey scripts or kill `AutoHotkey*.exe` processes broadly: users often run several scripts.
-- Do not change `HKCU\Keyboard Layout\Toggle` outside `install.ps1`/`uninstall.ps1` and the script itself; `original-hotkeys.json` is the only record of the user's previous settings.
+- The program runs on every key event. Never add a `MessageBox` or anything else that shows a window to `run` mode; keep panics caught and logged. A dialog in the hook path would show one per keystroke. The only message box is the result of a double-click install.
+- Every child process the program starts must be hidden (`CREATE_NO_WINDOW`).
+- `tests/scenarios.ps1` sends real key events to the foreground window. Do not run it while the user is typing or playing; check the foreground process and the idle time first.
+- Do not kill `alt-shift-fix.exe` and leave it dead: the Windows hotkey stays off until it restarts. Use `stop` or `uninstall`.
+- Do not change `HKCU\Keyboard Layout\Toggle` or `HKCU\Software\alt-shift-fix` outside the program: the record is the only copy of the user's previous settings.
 - Debug logs contain key codes typed by the user. Do not share them without stripping them first.
 
 ## Repository map
 
 | Path | Purpose |
 |---|---|
-| `alt-shift-fix.ahk` | the script: `CloseOtherCopies`, `DisableSystemHotkey`/`RestoreSystemHotkey` (OnExit), chord state machine (`KeyDown`, `KeyUp`), `ResyncKeys` (lost key-ups), `RefreshHook`, `SwitchLayout` |
-| `install.ps1` | per-user install, records original hotkeys, sign-in task, start and self-check |
-| `uninstall.ps1` | stop via `/exit`, remove task, shortcut and files, restore hotkeys, `SPI_SETLANGTOGGLE` |
+| `src/chord.rs` | the chord state machine, no Windows calls, unit tests |
+| `src/app.rs` | `run`: hidden window, keyboard hook, timers (lost key-ups and dead hook, reinstall, settings, switch check), lock screen, sign-out |
+| `src/layout.rs` | focused window, layout list, `WM_INPUTLANGCHANGEREQUEST` |
+| `src/hotkeys.rs` | `Toggle` registry values: record, disable, restore |
+| `src/instance.rs` | single copy (mutex, exit message), the 1.x AutoHotkey copies |
+| `src/setup.rs` | install, uninstall, status, the scheduled task, elevation |
+| `src/log.rs` | `errors.log`, `debug.log` |
 | `tests/scenarios.ps1` | 12 synthetic chord scenarios via `SendInput` |
-| `llms.txt` | short index for agents |
+| `.github/workflows/build.yml` | CI: clippy, tests, build; draft release and SignPath signing on tags |
 
-Brittle constants: virtual-key codes `0xA0/0xA1` (Shift), `0xA4/0xA5` (Alt), blockers `0xA2/0xA3/0x5B/0x5C`; message `0x50`; `SPI_SETLANGTOGGLE = 0x5B`; registry value `"3"` = not assigned.
+Brittle constants: virtual-key codes `0xA0/0xA1` (Shift), `0xA4/0xA5` (Alt), blockers `0xA2/0xA3/0x5B/0x5C`, mask key `0xE8`; message `0x50`; `SPI_SETLANGTOGGLE = 0x5B`; registry value `"3"` = not assigned; fake Shift events carry `LLKHF_EXTENDED`.
 
 ## Develop and release
 
-1. Edit `alt-shift-fix.ahk`. Validate without running: `& "$env:ProgramFiles\AutoHotkey\v2\AutoHotkey64.exe" /ErrorStdOut /validate .\alt-shift-fix.ahk` (exit code 0).
-2. Start it hidden with `/debug`, send one harmless key (F24), confirm no window and no error log, then run `tests/scenarios.ps1` twice: alone, and with a second AutoHotkey script running that has a keyboard hotkey (for example `$#+s::Send "{PrintScreen}"`). A second hook changes which injected keys this script sees; v1.0.0 broke only in that setup.
-3. Test `install.ps1` → `install.ps1` again → `uninstall.ps1` and check that the `Toggle` values return to what they were.
-4. Release: zip `alt-shift-fix.ahk`, `install.ps1`, `uninstall.ps1`, `README.md`, `AGENTS.md`, `LICENSE`, `tests/` as `alt-shift-fix-vX.Y.Z.zip`, write `SHA256SUMS.txt`, `gh release create vX.Y.Z`.
+1. `cargo clippy --release -- -D warnings` and `cargo test`.
+2. Run the build without installing: `alt-shift-fix.exe stop`, then start `target\release\alt-shift-fix.exe run --debug` from a copy outside `target` (a running exe blocks the next build). Confirm no window and no `errors.log`, then run `tests/scenarios.ps1` twice: alone, and with a second program that has a low-level keyboard hook running (for example an AutoHotkey script with `$#+s::Send "{PrintScreen}"`).
+3. Test `install`, `install` again, `status`, `stop`, `uninstall`, and check that the `Toggle` values return to what they were.
+4. Release: bump the version in `Cargo.toml`, tag `vX.Y.Z` and push the tag. CI builds, signs (once SignPath is set up) and drafts the release with `alt-shift-fix.exe` and `SHA256SUMS.txt`; publish the draft by hand.

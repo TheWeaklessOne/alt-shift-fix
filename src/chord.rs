@@ -8,7 +8,7 @@
 //!   auto-repeat key-downs;
 //! - Ctrl or Win held blocks it, so Ctrl+Alt+Shift shortcuts are left alone.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub const VK_SHIFT: u16 = 0x10;
 pub const VK_CONTROL: u16 = 0x11;
@@ -42,6 +42,9 @@ pub enum Action {
 pub struct Chord {
     /// Keys currently down -> time of their first key-down (ms).
     down: HashMap<u16, u64>,
+    /// Keys Windows reported as up at the last resync; dropped if still up
+    /// at the next one.
+    suspects: HashSet<u16>,
     armed: bool,
 }
 
@@ -80,6 +83,10 @@ impl Chord {
         self.down.len()
     }
 
+    pub fn is_down(&self, vk: u16) -> bool {
+        self.down.contains_key(&normalize(vk))
+    }
+
     fn any(&self, f: fn(u16) -> bool) -> bool {
         self.down.keys().any(|&vk| f(vk))
     }
@@ -90,6 +97,7 @@ impl Chord {
         if vk == 0 || vk == VK_MASK {
             return Action::None;
         }
+        self.suspects.remove(&vk);
         if is_down {
             if self.down.contains_key(&vk) {
                 return Action::None; // auto-repeat: not a new key
@@ -117,11 +125,20 @@ impl Chord {
 
     /// Drop keys whose key-up was lost (secure desktop, UAC prompt, a hook
     /// that missed it). `still_down(vk)` asks Windows for the physical state.
-    /// Keys pressed in the last STALE_MS are left alone, so events still
-    /// queued behind this check are not misread.
+    /// Keys pressed in the last STALE_MS are left alone, and a key must be
+    /// seen up on two checks in a row, so a key-up still queued behind this
+    /// check is not taken for a lost one.
     pub fn resync(&mut self, now: u64, still_down: impl Fn(u16) -> bool) {
-        self.down
-            .retain(|&vk, &mut since| now.saturating_sub(since) <= STALE_MS || still_down(vk));
+        let suspects = &mut self.suspects;
+        self.down.retain(|&vk, &mut since| {
+            if now.saturating_sub(since) <= STALE_MS || still_down(vk) {
+                suspects.remove(&vk);
+                true
+            } else {
+                suspects.insert(vk) // false the second time in a row: drop it
+            }
+        });
+        self.suspects.retain(|vk| self.down.contains_key(vk));
         if !(self.any(is_alt) && self.any(is_shift)) {
             self.armed = false;
         }
@@ -253,10 +270,34 @@ mod tests {
         let mut c = Chord::new();
         c.key(C, true, 0); // Ctrl's key-up gets lost
         c.resync(1000, |_| false);
+        assert_eq!(c.held_count(), 1, "one check is not enough");
+        c.resync(2000, |_| false);
         assert_eq!(c.held_count(), 0);
-        c.key(A, true, 1010);
-        c.key(S, true, 1020);
-        assert_eq!(c.key(S, false, 1030), Action::Switch);
+        c.key(A, true, 2010);
+        c.key(S, true, 2020);
+        assert_eq!(c.key(S, false, 2030), Action::Switch);
+    }
+
+    #[test]
+    fn key_up_queued_behind_resync_still_switches() {
+        // Both keys held > STALE_MS; Shift is released and Windows already
+        // reports it up, but its key-up event arrives after the check.
+        let mut c = Chord::new();
+        c.key(A, true, 0);
+        c.key(S, true, 0);
+        c.resync(1000, |vk| vk == A);
+        assert!(c.armed());
+        assert_eq!(c.key(S, false, 1001), Action::Switch);
+    }
+
+    #[test]
+    fn suspect_cleared_when_key_seen_again() {
+        let mut c = Chord::new();
+        c.key(C, true, 0);
+        c.resync(1000, |_| false);
+        c.resync(2000, |_| true);
+        c.resync(3000, |_| false);
+        assert_eq!(c.held_count(), 1);
     }
 
     #[test]
@@ -275,7 +316,8 @@ mod tests {
         c.key(A, true, 0);
         c.key(S, true, 0);
         c.resync(1000, |_| false);
+        c.resync(2000, |_| false);
         assert!(!c.armed());
-        assert_eq!(c.key(A, false, 1010), Action::None);
+        assert_eq!(c.key(A, false, 2010), Action::None);
     }
 }
