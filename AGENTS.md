@@ -17,6 +17,7 @@ Status: v2.0.0 (Rust). Versions 1.x were an AutoHotkey v2 script; `install` remo
 | Logs | `errors.log`, `debug.log` (only with `run --debug`; contains key codes) in `%LOCALAPPDATA%\alt-shift-fix`, or `<install dir>\logs` for an elevated (admin mode) copy. Rotated at 1 MB. |
 | Process | `alt-shift-fix.exe`, hidden window of class `AltShiftFix.Main`, mutex `Local\AltShiftFix.Instance`. An admin-mode copy runs elevated; stop it with `alt-shift-fix.exe stop` (registered message `AltShiftFix.Exit`, allowed through UIPI), which waits until it has exited and restored the settings. |
 | Needs from the user | approval of the download, and of the UAC prompt in admin mode |
+| Where to run it | in the signed-in user's desktop session (a terminal on that PC). Over SSH or from a service, `install`, `uninstall` and `stop` refuse (exit 1) and `status` reports `Running: unknown` (exit 2), because the running copy cannot be seen from there. |
 
 ## Install procedure
 
