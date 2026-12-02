@@ -15,15 +15,26 @@ $toggleKey = 'HKCU:\Keyboard Layout\Toggle'
 $toggleNames = 'Hotkey', 'Language Hotkey', 'Layout Hotkey'
 
 # Stop the script: a new copy started with /exit closes the running one and
-# quits. Other AutoHotkey scripts are not touched.
-$ahk = $null
+# quits. Other AutoHotkey scripts are not touched. Use the AutoHotkey the
+# install used: the sign-in task (plain exe, its UIA sibling stops a UIA copy
+# without a hand-over), the v1.0.0 shortcut, then where install.ps1 looks.
+$candidates = @()
+$task = Get-ScheduledTask -TaskName 'alt-shift-fix' -ErrorAction SilentlyContinue
+if ($task) {
+    foreach ($exec in $task.Actions.Execute) {
+        if ($exec) { $candidates += ($exec -replace '\.exe$', '_UIA.exe'), $exec }
+    }
+}
 if (Test-Path $shortcut) {
-    $ahk = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut).TargetPath
+    $candidates += (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut).TargetPath
 }
-if (-not $ahk -or -not (Test-Path $ahk)) {
-    $ahk = Join-Path $env:ProgramFiles 'AutoHotkey\v2\AutoHotkey64_UIA.exe'
+foreach ($reg in 'HKLM:\SOFTWARE\AutoHotkey', 'HKCU:\SOFTWARE\AutoHotkey') {
+    $dir = (Get-ItemProperty $reg -ErrorAction SilentlyContinue).InstallDir
+    if ($dir) { $candidates += Join-Path $dir 'v2\AutoHotkey64_UIA.exe' }
 }
-if ((Test-Path $script) -and (Test-Path $ahk)) {
+$candidates += Join-Path $env:ProgramFiles 'AutoHotkey\v2\AutoHotkey64_UIA.exe'
+$ahk = $candidates | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+if ((Test-Path $script) -and $ahk) {
     Start-Process $ahk -ArgumentList ('"' + $script + '"'), '/exit'
     Start-Sleep -Seconds 2
 }

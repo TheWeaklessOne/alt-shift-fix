@@ -35,6 +35,37 @@ function Find-AutoHotkeyUia {
     return $null
 }
 
+# Script paths of the running AutoHotkey scripts: each has a hidden main
+# window titled "<script path> - AutoHotkey v<version>". Paths are returned in
+# long form so they compare with -eq (case-insensitive in PowerShell).
+Add-Type -Namespace AltShiftFix -Name Win -MemberDefinition @'
+public delegate bool EnumProc(System.IntPtr hwnd, System.IntPtr lParam);
+[DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc f, System.IntPtr lParam);
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(System.IntPtr hwnd, System.Text.StringBuilder s, int n);
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(System.IntPtr hwnd, System.Text.StringBuilder s, int n);
+[DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern uint GetLongPathName(string path, System.Text.StringBuilder s, uint n);
+'@
+function Get-LongPath([string]$path) {
+    $sb = New-Object System.Text.StringBuilder 32768
+    if ([AltShiftFix.Win]::GetLongPathName($path, $sb, 32768)) { $sb.ToString() } else { $path }
+}
+function Get-RunningAhkScripts {
+    $paths = New-Object System.Collections.ArrayList
+    $callback = [AltShiftFix.Win+EnumProc] {
+        param($hwnd, $lParam)
+        $class = New-Object System.Text.StringBuilder 64
+        [void][AltShiftFix.Win]::GetClassName($hwnd, $class, 64)
+        if ($class.ToString() -eq 'AutoHotkey') {
+            $title = New-Object System.Text.StringBuilder 1024
+            [void][AltShiftFix.Win]::GetWindowText($hwnd, $title, 1024)
+            if ($title.ToString() -match '^(.*) - AutoHotkey v') { [void]$paths.Add((Get-LongPath $Matches[1])) }
+        }
+        $true
+    }
+    [void][AltShiftFix.Win]::EnumWindows($callback, [IntPtr]::Zero)
+    $paths
+}
+
 if (-not (Test-Path $source)) { throw "alt-shift-fix.ahk not found next to install.ps1 ($source)." }
 
 $ahk = Find-AutoHotkeyUia
@@ -50,11 +81,19 @@ New-Item -ItemType Directory -Force $dest | Out-Null
 
 # Remember the hotkey settings once, before the script changes them, so a
 # reinstall does not overwrite the real originals with the script's own value.
+# If the record is missing while a copy of the script is running (deleted by
+# hand, or a copy started from elsewhere), the current "3"s are the script's,
+# not the user's: record the Windows defaults instead.
 if (-not (Test-Path $state)) {
     $original = [ordered]@{}
     $props = Get-ItemProperty $toggleKey -ErrorAction SilentlyContinue
     foreach ($name in $toggleNames) {
         $original[$name] = if ($props -and $null -ne $props.$name) { [string]$props.$name } else { $null }
+    }
+    $allOff = ($toggleNames | Where-Object { $original[$_] -ne '3' }).Count -eq 0
+    $copyRunning = [bool](Get-RunningAhkScripts | Where-Object { (Split-Path $_ -Leaf) -eq 'alt-shift-fix.ahk' })
+    if ($allOff -and $copyRunning) {
+        foreach ($name in $toggleNames) { $original[$name] = $null }
     }
     $original | ConvertTo-Json | Set-Content -Encoding UTF8 $state
 }
@@ -104,7 +143,8 @@ Start-Sleep -Seconds 2
 
 $props = Get-ItemProperty $toggleKey -ErrorAction SilentlyContinue
 $hotkeyOff = $props -and ($toggleNames | Where-Object { $props.$_ -ne '3' }).Count -eq 0
-$running = [bool](Get-Process AutoHotkey64_UIA -ErrorAction SilentlyContinue)
+$self = Get-LongPath $script
+$running = [bool](Get-RunningAhkScripts | Where-Object { $_ -eq $self })   # this script, not any AutoHotkey script
 $errors = Join-Path $dest 'alt-shift-fix.errors.log'
 
 if ($running -and $hotkeyOff -and -not (Test-Path $errors)) {

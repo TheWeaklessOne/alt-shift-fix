@@ -35,17 +35,31 @@ if !InStr(A_AhkPath, "_UIA") {
 }
 
 ; One copy at a time: ask any other copy of this script to quit (its OnExit
-; runs) and wait for it. #SingleInstance Force would do the same but may show
-; a prompt when it cannot close the other copy.
+; runs) and wait for it; end it if it does not quit in 5 s, so its OnExit
+; cannot turn the Windows hotkey back on after this copy has turned it off.
+; #SingleInstance Force would do the same but may show a prompt when it cannot
+; close the other copy. A copy is any AutoHotkey main window whose title names
+; this script file, whatever the AutoHotkey version or path spelling.
+LongPath(path) {
+    buf := Buffer(65536)
+    n := DllCall("GetLongPathNameW", "Str", path, "Ptr", buf, "UInt", 32768, "UInt")
+    return n ? StrGet(buf, n, "UTF-16") : path
+}
 CloseOtherCopies() {
     DetectHiddenWindows(true)
-    SetTitleMatchMode(3)
-    title := A_ScriptFullPath " - AutoHotkey v" A_AhkVersion
-    for hwnd in WinGetList(title " ahk_class AutoHotkey") {
+    self := LongPath(A_ScriptFullPath)
+    for hwnd in WinGetList("ahk_class AutoHotkey") {
         if (hwnd = A_ScriptHwnd)
             continue
+        title := ""
+        try title := WinGetTitle(hwnd)
+        if !RegExMatch(title, "^(.*) - AutoHotkey v", &m) || (LongPath(m[1]) != self)  ; != is case-insensitive
+            continue
         try PostMessage(0x111, 65405, 0, , hwnd)   ; WM_COMMAND, ID_FILE_EXIT
-        try WinWaitClose(hwnd, , 5)
+        closed := false
+        try closed := WinWaitClose(hwnd, , 5)
+        if !closed
+            try ProcessClose(WinGetPID(hwnd))
     }
 }
 CloseOtherCopies()
@@ -68,6 +82,7 @@ VK_MASK := 0xE8
 VK_LSHIFT := 0xA0, VK_RSHIFT := 0xA1, VK_LALT := 0xA4, VK_RALT := 0xA5
 BLOCKERS := Map(0xA2, "LCtrl", 0xA3, "RCtrl", 0x5B, "LWin", 0x5C, "RWin")
 
+switchSeq := 0       ; /debug only: number of the latest switch
 held := Map()        ; vk -> A_TickCount of its key-down, for Alt, Shift and BLOCKERS
 armed := false
 
@@ -221,7 +236,13 @@ SwitchLayout() {
     if DEBUG
         try DebugLog(Format("switch {:X} -> {:X} in {}", cur & 0xFFFF, next & 0xFFFF, WinGetProcessName(hwnd)))
     PostMessage(0x50, 0, next, target)  ; WM_INPUTLANGCHANGEREQUEST
-    if DEBUG
-        SetTimer(() => DebugLog(Format("result {:X} (wanted {:X})"
-            , DllCall("GetKeyboardLayout", "UInt", tid, "Ptr") & 0xFFFF, next & 0xFFFF)), -300)
+    if DEBUG {
+        ; Check the layout 300 ms later, unless another switch came first: then
+        ; the layout would show that switch, and the next one's "cur" in the
+        ; log already says whether this one was applied.
+        global switchSeq
+        seq := ++switchSeq
+        SetTimer(() => seq = switchSeq ? DebugLog(Format("result {:X} (wanted {:X})"
+            , DllCall("GetKeyboardLayout", "UInt", tid, "Ptr") & 0xFFFF, next & 0xFFFF)) : 0, -300)
+    }
 }
