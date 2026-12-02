@@ -106,14 +106,15 @@ pub fn recorded() -> Option<Values> {
     key_exists(RECORD).then(|| NAMES.map(|n| read(RECORD, n)))
 }
 
+/// Folder of the AutoHotkey version (v1.x).
+fn legacy_dir() -> Option<std::path::PathBuf> {
+    Some(std::path::Path::new(&std::env::var_os("LOCALAPPDATA")?).join("AltShiftFix"))
+}
+
 /// Values recorded by the AutoHotkey version (v1.x) in original-hotkeys.json:
 /// {"Hotkey": null, "Language Hotkey": "1", ...}.
 fn legacy_record() -> Option<Values> {
-    let dir = std::env::var_os("LOCALAPPDATA")?;
-    let text = std::fs::read_to_string(
-        std::path::Path::new(&dir).join(r"AltShiftFix\original-hotkeys.json"),
-    )
-    .ok()?;
+    let text = std::fs::read_to_string(legacy_dir()?.join("original-hotkeys.json")).ok()?;
     Some(NAMES.map(|name| {
         let rest = &text[text.find(&format!("\"{name}\""))? + name.len() + 2..];
         let rest = rest.trim_start().strip_prefix(':')?.trim_start();
@@ -123,20 +124,23 @@ fn legacy_record() -> Option<Values> {
 }
 
 /// Record the user's settings once, before the first change. When there is
-/// no record but all three values are already "3", they were set by an
-/// earlier copy that did not get to restore them, so record the Windows
-/// defaults instead. A record left by the AutoHotkey version wins.
+/// no record but all three values are already "3" while a copy runs, they
+/// are that copy's, so record the Windows defaults instead. A record left by
+/// the AutoHotkey version wins.
 pub fn record_once() {
     if key_exists(RECORD) {
         return;
     }
     let values = legacy_record().unwrap_or_else(|| {
         let cur = current();
-        if cur.iter().all(|v| v.as_deref() == Some(OFF)) {
-            [None, None, None]
-        } else {
-            cur
-        }
+        // All "3" with a copy of this program (or of 1.x) running: its own
+        // values, so the user's were the Windows defaults. With none
+        // running, the user set "Not assigned" themselves; keep that.
+        let ours = cur.iter().all(|v| v.as_deref() == Some(OFF))
+            && (!crate::instance::others().is_empty()
+                || !crate::instance::legacy_copies().is_empty()
+                || legacy_dir().is_some_and(|d| d.exists()));
+        if ours { [None, None, None] } else { cur }
     });
     if !create_key(RECORD) {
         crate::log::error("cannot create the hotkey record");

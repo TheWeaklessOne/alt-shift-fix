@@ -21,7 +21,7 @@ jobs:
       - name: Check
         run: |
           rustup update stable
-          cargo clippy --release --locked -- -D warnings
+          cargo clippy --release --locked --all-targets -- -D warnings
           cargo test --release --locked
 
       - name: Build

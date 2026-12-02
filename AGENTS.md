@@ -78,7 +78,7 @@ Brittle constants: virtual-key codes `0xA0/0xA1` (Shift), `0xA4/0xA5` (Alt), blo
 
 ## Develop and release
 
-1. `cargo clippy --release -- -D warnings` and `cargo test`.
+1. `cargo clippy --release --all-targets -- -D warnings` and `cargo test`.
 2. Run the build without installing: `alt-shift-fix.exe stop`, then start `target\release\alt-shift-fix.exe run --debug` from a copy outside `target` (a running exe blocks the next build). Confirm no window and no `errors.log`, then run `tests/scenarios.ps1` twice: alone, and with a second program that has a low-level keyboard hook running (for example an AutoHotkey script with `$#+s::Send "{PrintScreen}"`).
 3. Test `install`, `install` again, `status`, `stop`, `uninstall`, and check that the `Toggle` values return to what they were.
 4. Release: bump the version in `Cargo.toml`, tag `vX.Y.Z` and push the tag. CI builds, signs (once SignPath is set up) and drafts the release with `alt-shift-fix.exe` and `SHA256SUMS.txt`; publish the draft by hand.

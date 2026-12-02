@@ -92,7 +92,15 @@ fn main() {
     let console = redirected || unsafe { AttachConsole(ATTACH_PARENT_PROCESS) } != 0;
     let elevated_step = has("--elevated-step");
     let mut out = Vec::new();
+    let needs_desktop = matches!(command, "install" | "" | "uninstall" | "stop" | "--exit");
     let code = match command {
+        _ if needs_desktop && !instance::on_user_desktop() => {
+            out.push(
+                "Run this in the signed-in user's desktop session, not over SSH or from a service: from here the running copy cannot be seen or stopped."
+                    .into(),
+            );
+            1
+        }
         "install" | "" => setup::install(has("--user"), elevated_step, report, &mut out),
         "uninstall" => setup::uninstall(elevated_step, report, &mut out),
         "status" => setup::status(&mut out),

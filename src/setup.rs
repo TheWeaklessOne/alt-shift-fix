@@ -12,20 +12,20 @@
 //! Either way a per-user scheduled task starts it at sign-in: items in the
 //! Startup folder can start minutes later.
 
+use crate::wide::from_pw;
 use crate::wide::w;
 use crate::{hotkeys, instance, log};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr::null_mut;
-use std::time::Duration;
-use crate::wide::from_pw;
 use std::sync::OnceLock;
+use std::time::Duration;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree};
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::{
-    GetTokenInformation, TOKEN_ELEVATION_TYPE, TOKEN_QUERY, TOKEN_USER, TokenElevationType,
-    TokenUser,
+    GetTokenInformation, TOKEN_ELEVATION, TOKEN_ELEVATION_TYPE, TOKEN_QUERY, TOKEN_USER,
+    TokenElevation, TokenElevationType, TokenUser,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::Threading::{
@@ -33,8 +33,8 @@ use windows_sys::Win32::System::Threading::{
     WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Shell::{
-    FOLDERID_ProgramFiles, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, SHGetKnownFolderPath,
-    ShellExecuteExW,
+    FOLDERID_ProgramFiles, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+    SHGetKnownFolderPath, ShellExecuteExW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
@@ -98,8 +98,7 @@ fn program_files() -> PathBuf {
     }
     PathBuf::from(r"C:\Program Files")
 }
-// TOKEN_ELEVATION_TYPE values
-const ELEVATION_FULL: TOKEN_ELEVATION_TYPE = 2;
+// TOKEN_ELEVATION_TYPE value of an administrator's filtered token
 const ELEVATION_LIMITED: TOKEN_ELEVATION_TYPE = 3;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -150,13 +149,32 @@ fn elevation_type() -> TOKEN_ELEVATION_TYPE {
     }
 }
 
+/// Running with full administrator rights. TokenElevation, not the
+/// elevation type: with UAC off or over SSH an administrator's token is
+/// elevated while its type is "default".
 pub fn is_elevated() -> bool {
-    elevation_type() == ELEVATION_FULL
+    unsafe {
+        let mut token: HANDLE = null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let mut e = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            (&mut e as *mut TOKEN_ELEVATION).cast(),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        );
+        CloseHandle(token);
+        ok != 0 && e.TokenIsElevated != 0
+    }
 }
 
 /// An administrator who can elevate (or already is elevated).
 pub fn is_admin() -> bool {
-    matches!(elevation_type(), ELEVATION_FULL | ELEVATION_LIMITED)
+    is_elevated() || elevation_type() == ELEVATION_LIMITED
 }
 
 /// errors.log of a copy installed in `mode` (see log::data_dir).
@@ -207,7 +225,8 @@ fn current_user() -> String {
 /// copy runs. Priority 4 = normal: the default (7) starts the program
 /// below normal priority, and a starved hook gets skipped by Windows under load.
 fn task_xml(exe: &Path, mode: Mode) -> String {
-    let user = xml_escape(&current_user());
+    // The SID, not DOMAIN\USERNAME from the environment the caller passed.
+    let user = xml_escape(&user_sid());
     let exe = xml_escape(&exe.to_string_lossy());
     let level = mode.run_level();
     format!(
@@ -410,10 +429,19 @@ fn install_files(mode: Mode, report: &mut Vec<String>) -> Result<PathBuf, String
     } else {
         Mode::Admin
     };
-    if other.dir().join(EXE).exists()
-        && (other == Mode::User || (is_elevated() && other_users_tasks().is_empty()))
-    {
-        let _ = std::fs::remove_dir_all(other.dir());
+    if other.dir().join(EXE).exists() {
+        if other == Mode::User {
+            // May be the folder this exe runs from: removed after it exits.
+            remove_dir_later(&other.dir(), report);
+        } else if !is_elevated() {
+            report.push(format!(
+                "Kept {}: removing it needs administrator rights (`uninstall` from an \
+                 administrator account removes it).",
+                other.dir().display()
+            ));
+        } else if other_users_tasks().is_empty() {
+            remove_dir_later(&other.dir(), report);
+        }
     }
     register_task(&target, mode).map_err(|e| format!("cannot register the sign-in task: {e}"))?;
     report.push(format!(
@@ -441,7 +469,8 @@ fn run_elevated(args: &str) -> Result<(u32, Vec<String>), String> {
     let (verb, file, params_w) = (w("runas"), w(&me), w(&params));
     let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
     info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
-    info.fMask = SEE_MASK_NOCLOSEPROCESS;
+    // No shell error dialog if elevation fails; the error is reported here.
+    info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI;
     info.lpVerb = verb.as_ptr();
     info.lpFile = file.as_ptr();
     info.lpParameters = params_w.as_ptr();
@@ -538,19 +567,30 @@ pub fn install(
             }
         }
     }
+    // The task may have started the old build again while the files were
+    // replaced (its 5-minute trigger); `run --ensure` would then keep it.
+    if let Err(e) = instance::stop_running() {
+        out.push(format!("Installed, but could not stop the old copy: {e}"));
+        return 1;
+    }
     if let Err(e) = start_task() {
         out.push(format!("Installed, but could not start it now: {e}"));
         return 1;
     }
     let running = wait_running(5);
     std::thread::sleep(Duration::from_millis(500));
-    let off = hotkeys::current().iter().all(|v| v.as_deref() == Some("3"));
+    // While the PC is locked the copy leaves the Windows hotkey on until
+    // unlock (an agent may install while the user is away).
+    let locked = crate::app::session_locked();
+    let off = locked || hotkeys::current().iter().all(|v| v.as_deref() == Some("3"));
     let errors = errors_log(mode);
     if running && off {
-        out.push(
+        out.push(if locked {
+            "Running. The PC is locked: the Windows Alt+Shift hotkey goes off at unlock.".into()
+        } else {
             "Running. The Windows Alt+Shift hotkey is off; alt-shift-fix switches layouts now."
-                .into(),
-        );
+                .into()
+        });
         if errors.exists() {
             out.push(format!(
                 "Note: {} exists from an earlier run.",
@@ -570,7 +610,11 @@ pub fn install(
 /// `uninstall`: remove the task, stop, remove the files, give Alt+Shift
 /// back to Windows.
 pub fn uninstall(elevated_step: bool, report_path: Option<&str>, out: &mut Vec<String>) -> i32 {
-    let admin_install = task_command().is_some_and(|p| p.starts_with(Mode::Admin.dir()));
+    // Elevate for an admin-mode task, and also to remove a Program Files
+    // copy this user's task no longer points to (it is kept while other
+    // users' tasks use it).
+    let admin_install = task_command().is_some_and(|p| p.starts_with(Mode::Admin.dir()))
+        || (is_admin() && Mode::Admin.dir().join(EXE).exists());
     if admin_install && !is_elevated() && !elevated_step {
         match run_elevated("uninstall --elevated-step") {
             Ok((code, lines)) => {
@@ -664,7 +708,11 @@ fn remove_dir_later(dir: &Path, out: &mut Vec<String>) {
 
 pub fn status(out: &mut Vec<String>) -> i32 {
     match task_command() {
-        Some(p) => out.push(format!("Installed: {} (task '{}')", p.display(), task_name())),
+        Some(p) => out.push(format!(
+            "Installed: {} (task '{}')",
+            p.display(),
+            task_name()
+        )),
         None => out.push("Installed: no sign-in task".into()),
     }
     let running: Vec<u32> = instance::windows()
@@ -672,9 +720,12 @@ pub fn status(out: &mut Vec<String>) -> i32 {
         .filter(|x| x.class == instance::CLASS)
         .map(|x| x.pid)
         .collect();
+    let desktop = instance::on_user_desktop();
     out.push(format!(
         "Running: {}",
-        if running.is_empty() {
+        if !desktop {
+            "unknown (not in the user's desktop session, e.g. over SSH)".into()
+        } else if running.is_empty() {
             "no".into()
         } else {
             format!("pid {running:?}")
@@ -704,5 +755,11 @@ pub fn status(out: &mut Vec<String>) -> i32 {
             logs.join(", ")
         }
     ));
-    if running.is_empty() { 1 } else { 0 }
+    if !desktop {
+        2
+    } else if running.is_empty() {
+        1
+    } else {
+        0
+    }
 }

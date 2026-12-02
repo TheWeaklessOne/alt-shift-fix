@@ -11,6 +11,9 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM,
 };
+use windows_sys::Win32::System::StationsAndDesktops::{
+    GetProcessWindowStation, GetUserObjectInformationW, UOI_NAME,
+};
 use windows_sys::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcessId, OpenProcess, PROCESS_TERMINATE, TerminateProcess,
 };
@@ -21,6 +24,25 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 pub const CLASS: &str = "AltShiftFix.Main";
 const MUTEX: &str = r"Local\AltShiftFix.Instance";
+
+/// Whether this process runs in the interactive window station (WinSta0),
+/// where the user's desktop and the running copy are. A command started over
+/// SSH or from a service runs elsewhere: it sees neither the copy's window
+/// nor its mutex, and would act as if nothing were running.
+pub fn on_user_desktop() -> bool {
+    let mut name = [0u16; 64];
+    let mut len = 0u32;
+    let ok = unsafe {
+        GetUserObjectInformationW(
+            GetProcessWindowStation(),
+            UOI_NAME,
+            name.as_mut_ptr().cast(),
+            (name.len() * 2) as u32,
+            &mut len,
+        )
+    };
+    ok != 0 && from_w(&name).eq_ignore_ascii_case("WinSta0")
+}
 
 pub fn exit_message() -> u32 {
     unsafe { RegisterWindowMessageW(w("AltShiftFix.Exit").as_ptr()) }
@@ -188,23 +210,27 @@ fn end_stragglers() {
 
 /// `stop`: ask the running copy to quit and wait until it has ended.
 pub fn stop_running() -> Result<usize, String> {
-    let n = ask_others_to_exit();
-    if n == 0 {
-        return Ok(0);
-    }
-    if !wait_gone(Duration::from_secs(5)) {
-        end_stragglers();
-        if !wait_gone(Duration::from_secs(2)) {
-            return Err(
-                "the running copy did not quit and could not be ended (it may run elevated)".into(),
-            );
+    let mut stopped = 0;
+    // A copy can start while this waits (the task fires every 5 minutes
+    // and at unlock): stop that one too, a few times at most.
+    for _ in 0..3 {
+        let n = ask_others_to_exit();
+        stopped += n;
+        if n > 0 && !wait_gone(Duration::from_secs(5)) {
+            end_stragglers();
+            if !wait_gone(Duration::from_secs(2)) {
+                return Err(
+                    "the running copy did not quit and could not be ended (it may run elevated)"
+                        .into(),
+                );
+            }
+        }
+        // Its window goes first; it restores the hotkeys after that and
+        // releases the mutex when the process ends. Callers write the hotkeys
+        // or replace the exe next, so wait for the end.
+        if wait_acquire(Duration::from_secs(5)).is_some() {
+            return Ok(stopped);
         }
     }
-    // Its window goes first; it restores the hotkeys after that and releases
-    // the mutex when the process ends. Callers write the hotkeys or replace
-    // the exe next, so wait for the end.
-    if wait_acquire(Duration::from_secs(5)).is_none() {
-        return Err("the running copy closed its window but did not exit".into());
-    }
-    Ok(n)
+    Err("a copy is still running: it keeps starting again or does not exit".into())
 }

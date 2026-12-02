@@ -76,6 +76,18 @@ pub fn is_blocker(vk: u16) -> bool {
     matches!(vk, VK_LCONTROL | VK_RCONTROL | VK_LWIN | VK_RWIN)
 }
 
+/// kbd.h SCANCODE_SIMULATED: set in the scan code of keys the keyboard
+/// layout made up.
+const SCANCODE_SIMULATED: u32 = 0x200;
+
+/// With NumLock on, Shift+Numpad4 makes the keyboard layout send a fake
+/// Shift-up before the numpad key and a fake Shift-down after it. Their scan
+/// code has SCANCODE_SIMULATED set (0x22A, 0x236). The extended flag does not
+/// tell them apart: every real right Shift carries it.
+pub fn is_fake_shift(vk: u16, scan_code: u32) -> bool {
+    is_shift(normalize(vk)) && scan_code & SCANCODE_SIMULATED != 0
+}
+
 impl Chord {
     pub fn new() -> Self {
         Self::default()
@@ -102,7 +114,11 @@ impl Chord {
     pub fn key(&mut self, vk: u16, is_down: bool, now: u64) -> Action {
         let vk = normalize(vk);
         let mut out = Action::default();
-        if vk == 0 || vk == VK_MASK {
+        // The program's own mask key never gets here (the hook skips its
+        // marked events). Another program's mask key (vkE8, sent by
+        // AutoHotkey after an Alt+Shift hotkey of its own) is a new key like
+        // any other and cancels the chord.
+        if vk == 0 {
             return out;
         }
         self.suspects.remove(&vk);
@@ -284,8 +300,18 @@ mod tests {
     }
 
     #[test]
-    fn mask_key_is_ignored() {
-        assert_eq!(run(&[d(S), d(A), d(VK_MASK), u(VK_MASK), u(A), u(S)]).0, 1);
+    fn foreign_mask_key_cancels() {
+        assert_eq!(run(&[d(S), d(A), d(VK_MASK), u(VK_MASK), u(A), u(S)]).0, 0);
+    }
+
+    #[test]
+    fn fake_shift_by_scan_code_not_extended_flag() {
+        assert!(!is_fake_shift(VK_RSHIFT, 0x36)); // real right Shift
+        assert!(!is_fake_shift(VK_LSHIFT, 0x2A)); // real left Shift
+        assert!(is_fake_shift(VK_LSHIFT, 0x22A)); // fake left Shift (NumLock)
+        assert!(is_fake_shift(VK_RSHIFT, 0x236)); // fake right Shift
+        assert!(is_fake_shift(VK_SHIFT, 0x22A));
+        assert!(!is_fake_shift(VK_LMENU, 0x238));
     }
 
     #[test]
