@@ -47,7 +47,8 @@ Status: v2.0.0 (Rust). Versions 1.x were an AutoHotkey v2 script; `install` remo
 | Every press seems ignored, indicator blinks | Windows hotkey back on, so both switch | it re-applies `"3"` within 30 s; `status` shows the values |
 | Works except in windows run as administrator | user-mode install | `install` as an administrator (without `--user`) |
 | Works everywhere except one app | that app ignores `WM_INPUTLANGCHANGEREQUEST` (possible for Start menu search, some UWP or console windows) | `run --debug`, three presses there; `debug.log` shows `switch` and `result` lines; Win+Space still works there |
-| `errors.log` appears | runtime error or a dropped hook (logged, never shown) | read it |
+| `errors.log` appears | runtime error (logged, never shown) | read it |
+| The task's Last Result is `0x800710E0` (-2147020576) | the 5-minute trigger was skipped because the copy is already running (IgnoreNew) | normal |
 | No switch in the On-Screen Keyboard or another UI Access tool | Windows does not let other programs drive those windows | expected; Win+Space works there |
 | AltGr+Shift does not switch | layout with AltGr: Windows reports it as Ctrl+Alt | expected, same as Windows; use the left Alt |
 | SmartScreen warns about the exe | unsigned release | check the SHA-256, then *More info > Run anyway* |

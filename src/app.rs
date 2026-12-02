@@ -15,8 +15,8 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::RemoteDesktop::{
     NOTIFY_FOR_THIS_SESSION, WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK,
-    WTSFreeMemory, WTSINFOEXW, WTSQuerySessionInformationW, WTSRegisterSessionNotification,
-    WTSSessionInfoEx, WTSUnRegisterSessionNotification,
+    WTS_SESSIONSTATE_UNLOCK, WTSFreeMemory, WTSINFOEXW, WTSQuerySessionInformationW,
+    WTSRegisterSessionNotification, WTSSessionInfoEx, WTSUnRegisterSessionNotification,
 };
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::System::Threading::{
@@ -153,7 +153,12 @@ fn on_key(msg: u32, kb: &KBDLLHOOKSTRUCT) {
         return;
     }
     let action = with(|s| {
-        let a = s.chord.key(vk, down, now());
+        let a = s.chord.key(
+            vk,
+            down,
+            now(),
+            |k| unsafe { GetAsyncKeyState(k as i32) } < 0,
+        );
         if log::debug_enabled() {
             log::debug(format!(
                 "{} vk={:02X} sc={:X} flags={:X} -> {:?} armed={}",
@@ -304,7 +309,10 @@ fn resync() {
         s.hook_misses >= 2
     });
     if dead == Some(true) {
-        log::error("the keyboard hook missed a held Alt or Shift twice; reinstalled it");
+        // A debug line, not an error: a key pressed where the hook cannot see
+        // it (an elevated window in front of a user-mode copy) looks the
+        // same, and the 30 s reinstall covers a hook Windows really dropped.
+        log::debug("the keyboard hook missed a held Alt or Shift twice; reinstalled it");
         rehook();
         with(|s| s.hook_misses = 0);
         seed_held_keys();
@@ -337,7 +345,10 @@ fn on_timer(hwnd: HWND, id: usize) {
             }
             // Lock and unlock come as session events; this catches one that
             // was missed (before registering, or a failed registration).
-            let now_locked = session_locked();
+            // Only a definite answer counts: "unknown" changes nothing.
+            let Some(now_locked) = session_locked() else {
+                return;
+            };
             if now_locked != locked {
                 on_session_change(if now_locked {
                     WTS_SESSION_LOCK
@@ -359,7 +370,7 @@ fn on_session_change(event: usize) {
     match event {
         WTS_SESSION_LOCK => {
             with(|s| s.locked = true);
-            hotkeys::restore();
+            hotkeys::restore(true);
             log::debug("locked: Windows hotkey restored");
         }
         WTS_SESSION_UNLOCK => {
@@ -389,7 +400,7 @@ unsafe extern "system" fn wnd_proc(
                     // Signing out or shutting down: the process may be ended
                     // right after this returns, so give Alt+Shift back now.
                     with(|s| s.ending = true);
-                    hotkeys::restore();
+                    hotkeys::restore(true);
                     log::debug("session ending: hotkeys restored");
                 }
                 return Some(0);
@@ -441,8 +452,9 @@ fn create_window() -> HWND {
     }
 }
 
-/// Whether this session is locked now (WTSSessionInfoEx).
-pub fn session_locked() -> bool {
+/// Whether this session is locked now (WTSSessionInfoEx): None when Windows
+/// does not say (the query fails, or the flags read "unknown").
+pub fn session_locked() -> Option<bool> {
     unsafe {
         let mut buf: *mut u16 = null_mut();
         let mut len = 0u32;
@@ -455,13 +467,20 @@ pub fn session_locked() -> bool {
         ) == 0
             || buf.is_null()
         {
-            return false;
+            return None;
         }
         let info = &*(buf as *const WTSINFOEXW);
-        let locked = info.Level == 1
-            && info.Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_LOCK as i32;
+        let flags = if info.Level == 1 {
+            info.Data.WTSInfoExLevel1.SessionFlags
+        } else {
+            -1
+        };
         WTSFreeMemory(buf.cast());
-        locked
+        match flags {
+            f if f == WTS_SESSIONSTATE_LOCK as i32 => Some(true),
+            f if f == WTS_SESSIONSTATE_UNLOCK as i32 => Some(false),
+            _ => None,
+        }
     }
 }
 
@@ -500,9 +519,11 @@ pub fn run() -> i32 {
     // Registered first, so an unlock right after this check is not missed.
     // Started while the PC is locked (the task brings back a copy that
     // died): keep the Windows hotkey for the lock screen until unlock.
-    let locked = session_locked();
+    // Unknown counts as unlocked: otherwise a PC that never answers would
+    // keep the Windows hotkey on for good.
+    let locked = session_locked() == Some(true);
     if locked {
-        hotkeys::restore();
+        hotkeys::restore(true);
     } else {
         hotkeys::disable();
     }
@@ -543,7 +564,7 @@ pub fn run() -> i32 {
         unsafe { UnhookWindowsHookEx(hook) };
     }
     unsafe { WTSUnRegisterSessionNotification(hwnd) };
-    hotkeys::restore();
+    hotkeys::restore(true);
     log::debug("exited, hotkeys restored");
     0
 }

@@ -219,10 +219,15 @@ pub fn stop_running() -> Result<usize, String> {
         if n > 0 && !wait_gone(Duration::from_secs(5)) {
             end_stragglers();
             if !wait_gone(Duration::from_secs(2)) {
-                return Err(
+                return Err(if others().is_empty() {
+                    // 1.x with UI Access runs above a normal process.
+                    "the AutoHotkey version (1.x) is running and cannot be ended from here: \
+                     exit it from its tray icon, or install without --user"
+                        .into()
+                } else {
                     "the running copy did not quit and could not be ended (it may run elevated)"
-                        .into(),
-                );
+                        .into()
+                });
             }
         }
         // Its window goes first; it restores the hotkeys after that and

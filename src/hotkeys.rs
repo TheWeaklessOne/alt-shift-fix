@@ -172,13 +172,14 @@ pub fn disable() -> bool {
 
 /// Put the recorded values back (a value recorded as missing is removed,
 /// which means the Windows default).
-pub fn restore() {
+pub fn restore(ours: bool) {
     // No record (it was deleted, or never written): put the Windows defaults
-    // back only over this program's own "3" values; anything else is the
-    // user's setting and stays.
+    // back only over "3" values this program set (`ours`: called by the
+    // running copy, or by uninstall after it removed one); anything else is
+    // the user's setting and stays.
     let values = match recorded() {
         Some(v) => v,
-        None if current().iter().all(|v| v.as_deref() == Some(OFF)) => [None, None, None],
+        None if ours && current().iter().all(|v| v.as_deref() == Some(OFF)) => [None, None, None],
         None => return,
     };
     for (name, value) in NAMES.iter().zip(values.iter()) {

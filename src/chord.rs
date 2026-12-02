@@ -72,9 +72,8 @@ pub fn is_alt(vk: u16) -> bool {
 pub fn is_shift(vk: u16) -> bool {
     vk == VK_LSHIFT || vk == VK_RSHIFT
 }
-pub fn is_blocker(vk: u16) -> bool {
-    matches!(vk, VK_LCONTROL | VK_RCONTROL | VK_LWIN | VK_RWIN)
-}
+/// Held with Alt+Shift, these make it a different shortcut (as in Windows).
+const BLOCKERS: [u16; 4] = [VK_LCONTROL, VK_RCONTROL, VK_LWIN, VK_RWIN];
 
 /// kbd.h SCANCODE_SIMULATED: set in the scan code of keys the keyboard
 /// layout made up.
@@ -111,7 +110,12 @@ impl Chord {
     }
 
     /// One key event. `now` is a millisecond clock (the event time).
-    pub fn key(&mut self, vk: u16, is_down: bool, now: u64) -> Action {
+    /// `held(vk)` says whether Windows has that key down (GetAsyncKeyState;
+    /// inside the hook it covers every earlier event). Whether the chord arms
+    /// is decided from it, not from the keys this hook saw: another program's
+    /// hook may swallow a key after this one saw it (a remapper that turns
+    /// Win into Alt), and a key held across a hook reinstall was never seen.
+    pub fn key(&mut self, vk: u16, is_down: bool, now: u64, held: impl Fn(u16) -> bool) -> Action {
         let vk = normalize(vk);
         let mut out = Action::default();
         // The program's own mask key never gets here (the hook skips its
@@ -132,7 +136,10 @@ impl Chord {
                 return out;
             }
             let was_armed = self.armed;
-            self.armed = self.any(is_alt) && self.any(is_shift) && !self.any(is_blocker);
+            let alt = is_alt(vk) || held(VK_LMENU) || held(VK_RMENU);
+            let shift = is_shift(vk) || held(VK_LSHIFT) || held(VK_RSHIFT);
+            let blocker = BLOCKERS.into_iter().any(&held);
+            self.armed = alt && shift && !blocker;
             if self.armed && !was_armed && is_alt(vk) {
                 self.mask_alt = Some(vk);
             }
@@ -184,6 +191,7 @@ impl Chord {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     const A: u16 = VK_LMENU;
     const RA: u16 = VK_RMENU;
@@ -193,16 +201,57 @@ mod tests {
     const W: u16 = 0x57;
     const TAB: u16 = 0x09;
 
-    /// Runs "+X" (down) / "-X" (up) steps 10 ms apart, returns switches and masks.
+    /// Runs "+X" (down) / "-X" (up) steps 10 ms apart, returns switches and
+    /// masks. Windows sees the same keys as the hook.
     fn run(steps: &[(u16, bool)]) -> (usize, usize) {
+        run_swallowed(steps, &[])
+    }
+
+    /// Same, but another hook behind this one swallows `swallowed`: this hook
+    /// sees those keys, Windows never has them down.
+    fn run_swallowed(steps: &[(u16, bool)], swallowed: &[u16]) -> (usize, usize) {
         let mut c = Chord::new();
+        let mut windows: HashSet<u16> = HashSet::new();
         let (mut sw, mut mask) = (0, 0);
         for (i, &(vk, down)) in steps.iter().enumerate() {
-            let a = c.key(vk, down, i as u64 * 10);
+            let a = c.key(vk, down, i as u64 * 10, |k| windows.contains(&k));
             sw += a.switch as usize;
             mask += a.mask as usize;
+            let vk = normalize(vk);
+            if down && !swallowed.contains(&vk) {
+                windows.insert(vk);
+            } else if !down {
+                windows.remove(&vk);
+            }
         }
         (sw, mask)
+    }
+
+    /// One event, Windows having down what this chord has down.
+    fn k(c: &mut Chord, vk: u16, down: bool, now: u64) -> Action {
+        let snap: HashSet<u16> = c.down.keys().copied().collect();
+        c.key(vk, down, now, |x| snap.contains(&x))
+    }
+
+    #[test]
+    fn remapped_win_to_alt_switches() {
+        // PowerToys/AutoHotkey behind this hook: physical LWin is swallowed
+        // and an LAlt injected. Windows switches on that Alt+Shift.
+        const LWIN: u16 = VK_LWIN;
+        assert_eq!(
+            run_swallowed(&[d(LWIN), d(A), d(S), u(S), u(LWIN), u(A)], &[LWIN]).0,
+            1
+        );
+    }
+
+    #[test]
+    fn alt_remapped_to_another_key_does_not_switch() {
+        // Right Alt remapped to Backspace: Windows never has an Alt down.
+        const BACK: u16 = 0x08;
+        assert_eq!(
+            run_swallowed(&[d(RA), d(BACK), d(S), u(S), u(RA), u(BACK)], &[RA]).0,
+            0
+        );
     }
     fn d(vk: u16) -> (u16, bool) {
         (vk, true)
@@ -235,9 +284,9 @@ mod tests {
     #[test]
     fn mask_comes_with_alt_up_not_alt_down() {
         let mut c = Chord::new();
-        c.key(S, true, 0);
-        assert_eq!(c.key(A, true, 10), Action::default());
-        let up = c.key(A, false, 20);
+        k(&mut c, S, true, 0);
+        assert_eq!(k(&mut c, A, true, 10), Action::default());
+        let up = k(&mut c, A, false, 20);
         assert!(up.mask && up.switch);
     }
 
@@ -245,8 +294,8 @@ mod tests {
     fn seeded_key_counts_as_held_without_switching() {
         let mut c = Chord::new();
         c.seed(S, 0);
-        assert!(!c.key(A, true, 10).switch);
-        assert!(c.key(A, false, 20).switch);
+        assert!(!k(&mut c, A, true, 10).switch);
+        assert!(k(&mut c, A, false, 20).switch);
     }
 
     #[test]
@@ -335,14 +384,14 @@ mod tests {
     #[test]
     fn resync_drops_lost_key_up() {
         let mut c = Chord::new();
-        c.key(C, true, 0); // Ctrl's key-up gets lost
+        k(&mut c, C, true, 0); // Ctrl's key-up gets lost
         c.resync(1000, |_| false);
         assert_eq!(c.held_count(), 1, "one check is not enough");
         c.resync(2000, |_| false);
         assert_eq!(c.held_count(), 0);
-        c.key(A, true, 2010);
-        c.key(S, true, 2020);
-        assert!(c.key(S, false, 2030).switch);
+        k(&mut c, A, true, 2010);
+        k(&mut c, S, true, 2020);
+        assert!(k(&mut c, S, false, 2030).switch);
     }
 
     #[test]
@@ -350,17 +399,17 @@ mod tests {
         // Both keys held > STALE_MS; Shift is released and Windows already
         // reports it up, but its key-up event arrives after the check.
         let mut c = Chord::new();
-        c.key(A, true, 0);
-        c.key(S, true, 0);
+        k(&mut c, A, true, 0);
+        k(&mut c, S, true, 0);
         c.resync(1000, |vk| vk == A);
         assert!(c.armed());
-        assert!(c.key(S, false, 1001).switch);
+        assert!(k(&mut c, S, false, 1001).switch);
     }
 
     #[test]
     fn suspect_cleared_when_key_seen_again() {
         let mut c = Chord::new();
-        c.key(C, true, 0);
+        k(&mut c, C, true, 0);
         c.resync(1000, |_| false);
         c.resync(2000, |_| true);
         c.resync(3000, |_| false);
@@ -370,8 +419,8 @@ mod tests {
     #[test]
     fn resync_keeps_fresh_and_held_keys() {
         let mut c = Chord::new();
-        c.key(A, true, 0);
-        c.key(S, true, 900);
+        k(&mut c, A, true, 0);
+        k(&mut c, S, true, 900);
         c.resync(1000, |vk| vk == A);
         assert_eq!(c.held_count(), 2);
         assert!(c.armed());
@@ -380,11 +429,11 @@ mod tests {
     #[test]
     fn resync_disarms_when_chord_keys_are_gone() {
         let mut c = Chord::new();
-        c.key(A, true, 0);
-        c.key(S, true, 0);
+        k(&mut c, A, true, 0);
+        k(&mut c, S, true, 0);
         c.resync(1000, |_| false);
         c.resync(2000, |_| false);
         assert!(!c.armed());
-        assert!(!c.key(A, false, 2010).switch);
+        assert!(!k(&mut c, A, false, 2010).switch);
     }
 }

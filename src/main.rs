@@ -61,11 +61,13 @@ fn main() {
     log::install_panic_hook();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let has = |flag: &str| args.iter().any(|a| a == flag);
-    let report = args
-        .iter()
-        .position(|a| a == "--report")
-        .and_then(|i| args.get(i + 1))
-        .map(String::as_str);
+    let value = |flag: &str| {
+        args.iter()
+            .position(|a| a == flag)
+            .and_then(|i| args.get(i + 1))
+            .map(String::as_str)
+    };
+    let report = value("--report");
     let command = args.first().map(String::as_str).unwrap_or("");
 
     if command == "run" {
@@ -78,6 +80,12 @@ fn main() {
                 .any(|x| x.class == instance::CLASS)
         {
             std::process::exit(0);
+        }
+        if !instance::on_user_desktop() {
+            // Over SSH or from a service: no keys to see, and a copy here
+            // would fight the user's over the hotkey settings.
+            println!("`run` works only in the signed-in user's desktop session; not running.");
+            std::process::exit(1);
         }
         log::set_debug(has("--debug"));
         std::process::exit(app::run());
@@ -102,7 +110,7 @@ fn main() {
             1
         }
         "install" | "" => setup::install(has("--user"), elevated_step, report, &mut out),
-        "uninstall" => setup::uninstall(elevated_step, report, &mut out),
+        "uninstall" => setup::uninstall(elevated_step, value("--task"), report, &mut out),
         "status" => setup::status(&mut out),
         "stop" | "--exit" => match instance::stop_running() {
             Ok(0) => {
@@ -133,7 +141,7 @@ fn main() {
         // The non-elevated parent prints the report.
     } else if console {
         print_lines(&out);
-    } else if command.is_empty() && !out.is_empty() {
+    } else if command.is_empty() && !out.is_empty() && instance::on_user_desktop() {
         // Only a double-click gets a box; a command started by another
         // program without a console stays silent (the exit code tells).
         message_box(&out.join("\n"), code == 0);

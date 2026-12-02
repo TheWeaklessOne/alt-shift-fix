@@ -181,7 +181,16 @@ pub fn is_admin() -> bool {
 fn errors_log(mode: Mode) -> PathBuf {
     match mode {
         Mode::Admin => mode.dir().join(r"logs\errors.log"),
-        Mode::User => log::data_dir_for(false).join("errors.log"),
+        Mode::User => {
+            // An elevated copy logs next to its exe (log::data_dir); a
+            // user-mode copy is elevated too when UAC is off.
+            let beside = mode.dir().join(r"logs\errors.log");
+            if beside.exists() {
+                beside
+            } else {
+                log::data_dir_for(false).join("errors.log")
+            }
+        }
     }
 }
 
@@ -443,6 +452,11 @@ fn install_files(mode: Mode, report: &mut Vec<String>) -> Result<PathBuf, String
             remove_dir_later(&other.dir(), report);
         }
     }
+    // A downloaded exe carries the "from the internet" mark; the installed
+    // copy is the user's choice now, so drop it.
+    let mut stream = target.clone().into_os_string();
+    stream.push(":Zone.Identifier");
+    let _ = std::fs::remove_file(PathBuf::from(stream));
     register_task(&target, mode).map_err(|e| format!("cannot register the sign-in task: {e}"))?;
     report.push(format!(
         "Installed to {} ({} mode).",
@@ -532,6 +546,19 @@ pub fn install(
     } else {
         Mode::Admin
     };
+    if mode == Mode::User
+        && !elevated_step
+        && !is_elevated()
+        && task_command().is_some_and(|p| p.starts_with(Mode::Admin.dir()))
+    {
+        // Its task runs with highest rights: a normal process can neither
+        // replace nor delete it.
+        out.push(
+            "An administrator-mode install exists. Run `uninstall` first, then `install --user`."
+                .into(),
+        );
+        return 1;
+    }
     if !elevated_step {
         // Before anything stops a running copy (its exit restores the
         // record): a first install records the user's own settings here.
@@ -581,7 +608,7 @@ pub fn install(
     std::thread::sleep(Duration::from_millis(500));
     // While the PC is locked the copy leaves the Windows hotkey on until
     // unlock (an agent may install while the user is away).
-    let locked = crate::app::session_locked();
+    let locked = crate::app::session_locked() == Some(true);
     let off = locked || hotkeys::current().iter().all(|v| v.as_deref() == Some("3"));
     let errors = errors_log(mode);
     if running && off {
@@ -609,14 +636,59 @@ pub fn install(
 
 /// `uninstall`: remove the task, stop, remove the files, give Alt+Shift
 /// back to Windows.
-pub fn uninstall(elevated_step: bool, report_path: Option<&str>, out: &mut Vec<String>) -> i32 {
+///
+/// In admin mode the Program Files part runs elevated. That step may run as
+/// another administrator (a standard user who types an administrator's
+/// password), so everything that belongs to the calling user (the task, the
+/// user-mode folder, the 1.x files, the settings) is done here, not there.
+pub fn uninstall(
+    elevated_step: bool,
+    caller_task: Option<&str>,
+    report_path: Option<&str>,
+    out: &mut Vec<String>,
+) -> i32 {
+    if elevated_step {
+        // The calling user's task (named by the caller: this step may run as
+        // another administrator), then the copy, then Program Files unless
+        // other users' tasks still use it.
+        if let Some(task) = caller_task.filter(|t| t.starts_with(TASK_PREFIX))
+            && schtasks(&["/Query", "/TN", task]).is_ok()
+            && let Err(e) = schtasks(&["/Delete", "/TN", task, "/F"])
+        {
+            out.push(format!("Could not remove the scheduled task: {e}"));
+        }
+        if let Err(e) = instance::stop_running() {
+            out.push(format!("Uninstall failed: {e}"));
+            write_report(report_path, out);
+            return 1;
+        }
+        remove_program_files(out);
+        write_report(report_path, out);
+        return 0;
+    }
+    let installed = task_command().is_some()
+        || Mode::User.dir().join(EXE).exists()
+        || Mode::Admin.dir().join(EXE).exists()
+        || !instance::others().is_empty()
+        || !instance::legacy_copies().is_empty();
     // Elevate for an admin-mode task, and also to remove a Program Files
     // copy this user's task no longer points to (it is kept while other
     // users' tasks use it).
     let admin_install = task_command().is_some_and(|p| p.starts_with(Mode::Admin.dir()))
         || (is_admin() && Mode::Admin.dir().join(EXE).exists());
-    if admin_install && !is_elevated() && !elevated_step {
-        match run_elevated("uninstall --elevated-step") {
+    // The task first: its 5-minute trigger must not start a new copy after
+    // the running one is stopped. An admin-mode task (highest rights) can
+    // only be deleted elevated: the elevated step does that one.
+    let elevate = admin_install && !is_elevated();
+    if !elevate
+        && task_exists()
+        && let Err(e) = schtasks(&["/Delete", "/TN", task_name(), "/F"])
+    {
+        out.push(format!("Could not remove the scheduled task: {e}"));
+    }
+    remove_old_task(out);
+    if elevate {
+        match run_elevated(&format!("uninstall --elevated-step --task {}", task_name())) {
             Ok((code, lines)) => {
                 let empty = lines.is_empty();
                 out.extend(lines);
@@ -635,43 +707,35 @@ pub fn uninstall(elevated_step: bool, report_path: Option<&str>, out: &mut Vec<S
             }
         }
     } else {
-        // The task first: its 5-minute trigger must not start a new copy
-        // after the running one is stopped.
-        if task_exists()
-            && let Err(e) = schtasks(&["/Delete", "/TN", task_name(), "/F"])
-        {
-            out.push(format!("Could not remove the scheduled task: {e}"));
-        }
-        remove_old_task(out);
         if let Err(e) = instance::stop_running() {
             out.push(format!("Uninstall failed: {e}"));
-            write_report(report_path, out);
             return 1;
         }
-        remove_dir_later(&Mode::User.dir(), out);
         if is_elevated() {
-            let others = other_users_tasks();
-            if others.is_empty() {
-                remove_dir_later(&Mode::Admin.dir(), out);
-            } else if Mode::Admin.dir().exists() {
-                out.push(format!(
-                    "Kept {}: other users of this PC still use it (tasks {}).",
-                    Mode::Admin.dir().display(),
-                    others.join(", ")
-                ));
-            }
-        }
-        remove_legacy(out);
-        if elevated_step {
-            write_report(report_path, out);
-            return 0;
+            remove_program_files(out);
         }
     }
-    hotkeys::restore();
+    remove_dir_later(&Mode::User.dir(), out);
+    remove_legacy(out);
+    hotkeys::restore(installed);
     hotkeys::forget();
     let _ = std::fs::remove_dir_all(log::data_dir_for(false));
     out.push("Uninstalled. Alt+Shift is handled by Windows again.".into());
     0
+}
+
+/// Remove the admin-mode folder unless other users' tasks still start it.
+fn remove_program_files(out: &mut Vec<String>) {
+    let others = other_users_tasks();
+    if others.is_empty() {
+        remove_dir_later(&Mode::Admin.dir(), out);
+    } else if Mode::Admin.dir().exists() {
+        out.push(format!(
+            "Kept {}: other users of this PC still use it (tasks {}).",
+            Mode::Admin.dir().display(),
+            others.join(", ")
+        ));
+    }
 }
 
 /// Remove an install folder. When this exe runs from it, Windows keeps the
